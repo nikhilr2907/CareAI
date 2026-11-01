@@ -19,6 +19,7 @@ class GraphState:
     department_order: Optional[List[str]] = None
     current_time: float = 0.0
     consumption_scale: float = 1.0
+    robot_initial_nodes: Optional[List[int]] = None
 
     def get_node_features(self) -> np.ndarray:
         """Extract compact per-node features: center, dimensions, stock level, consumption rate, time to stockout."""
@@ -202,7 +203,15 @@ class GraphState:
         continuous_features = []
         node_indices = []
 
-        mode_to_id = {None: 0, "walk": 1, "corridor": 1, "lift": 2, "elevator": 2, "stairs": 3}
+        mode_to_id = {
+            None: 0,
+            "walk": 1,
+            "corridor": 1,
+            "lift": 2,
+            "elevator": 2,
+            "service_lift": 2,
+            "stairs": 3,
+        }
         idx_to_id = {idx: node.node_id for idx, node in enumerate(self.nodes)}
 
         for edge in self.edges:
@@ -379,7 +388,15 @@ class GraphState:
         categorical_features = []
         node_indices = []
 
-        mode_to_id = {None: 0, "walk": 1, "corridor": 1, "lift": 2, "elevator": 2, "stairs": 3}
+        mode_to_id = {
+            None: 0,
+            "walk": 1,
+            "corridor": 1,
+            "lift": 2,
+            "elevator": 2,
+            "service_lift": 2,
+            "stairs": 3,
+        }
 
         for edge in self.edges:
             entry_x = edge.entry_point[0] if edge.entry_point else 0.0
@@ -415,7 +432,7 @@ class GraphState:
             ]
             continuous_features.append(edge_continuous)
 
-            is_bidirectional = 1  # All hospital corridors are bidirectional
+            is_bidirectional = int(edge.bidirectional)
 
             if edge.has_patient_bed and edge.clutter_level > 0.5:
                 obstacle_type = 3  # Both bed and clutter

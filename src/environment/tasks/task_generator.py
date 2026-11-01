@@ -216,36 +216,37 @@ def generate_inventory_tasks(
 
 
 def generate_random_ad_hoc_tasks(
-    graph_state, current_time: float, num_tasks: int, next_task_id: int = 0
+    graph_state, current_time: float, num_tasks: int, next_task_id: int = 0, rng=None
 ) -> Tuple[List[Task], int]:
     """Generate random ad-hoc tasks (inter-ward transfers, pharmacy deliveries)."""
+    rng = np.random if rng is None else rng
     new_tasks: list[Task] = []
     task_id = next_task_id
     num_nodes = len(graph_state.nodes)
 
     for _ in range(num_tasks):
         # Random source and destination
-        from_idx = np.random.randint(0, num_nodes)
-        to_idx = np.random.randint(0, num_nodes)
+        from_idx = rng.randint(0, num_nodes)
+        to_idx = rng.randint(0, num_nodes)
 
         # Allow same-room tasks some of the time
-        if np.random.random() >= 0.3:
+        if rng.random() >= 0.3:
             while to_idx == from_idx:
-                to_idx = np.random.randint(0, num_nodes)
+                to_idx = rng.randint(0, num_nodes)
 
         # Random task type
-        task_type = np.random.choice(["ad_hoc", "returns", "emergency"], p=[0.7, 0.25, 0.05])
+        task_type = rng.choice(["ad_hoc", "returns", "emergency"], p=[0.7, 0.25, 0.05])
 
         # Deadline window based on type
         if task_type == "emergency":
-            deadline_offset = np.random.uniform(60, 300)  # 1-5 minutes
+            deadline_offset = rng.uniform(60, 300)  # 1-5 minutes
         elif task_type == "ad_hoc":
-            deadline_offset = np.random.uniform(600, 1800)  # 10-30 minutes
+            deadline_offset = rng.uniform(600, 1800)  # 10-30 minutes
         else:  # returns
-            deadline_offset = np.random.uniform(1800, 3600)  # 30-60 minutes
+            deadline_offset = rng.uniform(1800, 3600)  # 30-60 minutes
 
         # Random number of items
-        num_items = np.random.randint(1, 5)
+        num_items = rng.randint(1, 5)
 
         task = Task(
             task_id=task_id,
@@ -253,7 +254,7 @@ def generate_random_ad_hoc_tasks(
             to_location_index=to_idx,
             deadline=current_time + deadline_offset,
             arrival_time=current_time,
-            estimated_duration=np.random.uniform(60, 180),
+            estimated_duration=rng.uniform(60, 180),
             task_type=task_type,
             num_items=num_items,
         )

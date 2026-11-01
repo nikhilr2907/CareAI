@@ -8,8 +8,8 @@ import torch.nn.functional as F
 
 from ..environment.graph import edge as edge_module
 
-# Feature vector index 0 is distance_m (excluded from the encoder); indices 1-12 are congestion/lift features. Direction/stop-count fields were dropped: unknown pre-traversal, or post-traversal only.
-EDGE_COST_FEATURE_DIM = 14
+# Distance (0) and baseline seconds (14) are excluded from the encoder.
+EDGE_COST_FEATURE_DIM = 15
 EDGE_COST_ENCODER_DIM = 13
 
 
@@ -20,7 +20,7 @@ class LearnedEdgeCostModel(nn.Module):
         super().__init__()
 
         self.input_dim = input_dim
-        encoder_input_dim = input_dim - 1  # distance_m (index 0) excluded from encoder
+        encoder_input_dim = input_dim - 2
 
         # Normalize congestion features before encoding (indices 1-8 span very different scales)
         self.input_norm = nn.LayerNorm(encoder_input_dim)
@@ -54,9 +54,8 @@ class LearnedEdgeCostModel(nn.Module):
         nn.init.constant_(variance_output.bias, -2.0)
 
     def forward(self, features: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Predict the delay-factor distribution (mean >= 1.0, clamped log-variance) from congestion features, excluding distance_m."""
-        # Congestion features only (exclude distance_m at index 0)
-        congestion_features = features[:, 1:]
+        """Predict delay factors from congestion features, excluding distance and baseline."""
+        congestion_features = features[:, 1:-1]
         h = self.encoder(self.input_norm(congestion_features))
 
         # Predict delay factor >= 1.0 (corridor can only be slower than free-flow)
@@ -72,18 +71,7 @@ class LearnedEdgeCostModel(nn.Module):
         """Predict path cost in seconds for Dijkstra, optionally risk-adjusted."""
         delay_factor, log_var = self.forward(features)
 
-        # time = delay_factor * (distance / max_v); sim/config convention uses 0.5 m/s uniformly.
-        distance = features[:, 0]
-        is_lift = features[:, 9]
-        floor_delta = features[:, 10]
-
-        # Lift edges aren't a distance/speed process -- approximate their baseline with the
-        # default wait+ride constants (mirrors GraphEdge's LIFT_WAIT_MU/SIGMA/RIDE_* defaults),
-        # since per-edge travel_time_model parameters aren't carried in the feature vector.
-        default_expected_wait_s = 336.8  # exp(1.6 + 0.5**2 / 2) * 60
-        lift_base_time = default_expected_wait_s + 25.0 * floor_delta.abs() + 15.0
-        corridor_base_time = distance / 0.5
-        base_time = torch.where(is_lift > 0.5, lift_base_time, corridor_base_time)
+        base_time = features[:, 14]
 
         if risk_sensitivity > 0.0:
             # Risk-adjusted: penalise edges with high variance in delay
@@ -105,20 +93,29 @@ class HeuristicEdgeCostModel:
 
     def predict_numpy(self, features_np: np.ndarray, risk_sensitivity: float = 0.0) -> np.ndarray:
         """Predict traversal cost using simple additive congestion/people/clutter penalties."""
-        distance = features_np[:, 0]
         num_robots = features_np[:, 2]
         people_count = features_np[:, 3]
         clutter = features_np[:, 4]
         approaching = features_np[:, 5]
 
-        # Match the simulator/config baseline corridor speed used elsewhere.
-        base_time = distance / 0.5
+        base_time = features_np[:, 14]
 
         congestion = (num_robots + approaching) * 1.5
         people_penalty = people_count * 0.5
         clutter_penalty = clutter * 10.0
-
-        return base_time + congestion + people_penalty + clutter_penalty
+        equipment_penalty = features_np[:, 11] * 1.5
+        bed_penalty = features_np[:, 13] * 6.0
+        emergency_penalty = features_np[:, 12] * base_time * 19.0
+        corridor_cost = (
+            base_time
+            + congestion
+            + people_penalty
+            + clutter_penalty
+            + equipment_penalty
+            + bed_penalty
+            + emergency_penalty
+        )
+        return np.where(features_np[:, 9] > 0.5, base_time, corridor_cost)
 
 
 class EdgeCostTrainer:
@@ -254,6 +251,7 @@ class EdgeCostManager:
     def state_dict(self) -> dict:
         """Return serializable state for checkpointing learned edge costs."""
         return {
+            "feature_dim": EDGE_COST_FEATURE_DIM,
             "model_state_dict": self.model.state_dict(),
             "optimizer_state_dict": self.trainer.optimizer.state_dict(),
             "trainer_buffer": self.trainer.buffer,
@@ -271,6 +269,8 @@ class EdgeCostManager:
         """Restore learned edge cost checkpoint state."""
         if not state:
             return
+        if state.get("feature_dim") != EDGE_COST_FEATURE_DIM:
+            raise ValueError("Incompatible edge-cost checkpoint; retrain with 15-feature baselines")
         self.model.load_state_dict(state["model_state_dict"])
         if "optimizer_state_dict" in state:
             self.trainer.optimizer.load_state_dict(state["optimizer_state_dict"])
@@ -332,9 +332,16 @@ class EdgeCostManager:
                     time_of_day,
                     float(edge.is_lift()),
                     float(edge.floor_delta),
-                    edge.equipment_equivalents() if edge_module.INCLUDE_EQUIPMENT_EMERGENCY_FEATURES else 0.0,
-                    float(edge.emergency_active) if edge_module.INCLUDE_EQUIPMENT_EMERGENCY_FEATURES else 0.0,
+                    edge.equipment_equivalents()
+                    if edge_module.INCLUDE_EQUIPMENT_EMERGENCY_FEATURES
+                    else 0.0,
+                    float(edge.emergency_active)
+                    if edge_module.INCLUDE_EQUIPMENT_EMERGENCY_FEATURES
+                    else 0.0,
                     float(edge.has_patient_bed),
+                    edge.expected_transit_duration_s()
+                    if edge.is_lift()
+                    else edge.distance_m / min(edge.max_v_ms, 0.5),
                 ]
             )
 

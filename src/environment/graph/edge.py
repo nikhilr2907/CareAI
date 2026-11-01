@@ -23,9 +23,11 @@ class GraphEdge:
     to_node: str  # Node ID this corridor connects to
     edge_id: Optional[str] = None
     mode: Optional[str] = None
+    bidirectional: bool = True  # one-way service corridors set this False
     floor_delta: int = 0
     travel_time_model: Optional[str] = None
     constraints: str = ""
+    robot_restricted: bool = False  # theatre/isolation zones etc. -- excluded from robot routing
 
     distance_m: float = 0.0  # Physical length of corridor (computed from entry/exit points)
     corridor_width: float = 1.9  # Physical width of corridor (meters) [cite: 407]
@@ -53,12 +55,16 @@ class GraphEdge:
 
     congestion_model: str = "density"  # "legacy" (capacity=2) or "density" (see effective_speed)
 
-    equipment_counts: dict[str, int] = field(default_factory=dict)  # category -> count, see _EQUIPMENT_SPECS
+    equipment_counts: dict[str, int] = field(
+        default_factory=dict
+    )  # category -> count, see _EQUIPMENT_SPECS
     equipment_base_rate: dict[str, float] = field(
         default_factory=dict
     )  # category -> Poisson arrivals/hour on this edge; falls back to a hospital-wide default if unset
 
-    emergency_active: bool = False  # rare patient-movement emergency in progress -- other traffic yields
+    emergency_active: bool = (
+        False  # rare patient-movement emergency in progress -- other traffic yields
+    )
     emergency_rate_per_hour: float = 0.01  # Poisson rate for this edge specifically
 
     def __post_init__(self) -> None:
@@ -182,7 +188,9 @@ class GraphEdge:
         """Occupant-equivalents this corridor's area can hold before effective_speed bottoms out."""
         bed_width = self._BED_WIDTH_M if self.has_patient_bed else 0.0
         eaten_width = bed_width + self._equipment_width_m()
-        effective_width = max(0.3, (self.corridor_width - eaten_width) * (1.0 - min(self.clutter_level, 0.95)))
+        effective_width = max(
+            0.3, (self.corridor_width - eaten_width) * (1.0 - min(self.clutter_level, 0.95))
+        )
         area_m2 = effective_width * max(self.distance_m, 0.5)
         return area_m2 * self._JAM_DENSITY_PER_M2
 
@@ -193,7 +201,12 @@ class GraphEdge:
         return 1.0 - (self.effective_speed() / self.max_v_ms)
 
     def is_lift(self) -> bool:
-        return self.mode in ("lift", "elevator")
+        return self.mode in ("lift", "elevator", "service_lift")
+
+    def is_robot_accessible(self) -> bool:
+        if self.robot_restricted:
+            return False
+        return self.mode not in ("lift", "elevator", "stairs")  # robots can't climb stairs either
 
     def _lift_params(self) -> tuple[float, float, float, float]:
         """Parse travel_time_model into (wait_mu, wait_sigma, ride_coef, ride_intercept), or defaults."""

@@ -15,6 +15,9 @@ class EmergencyEventManager:
 
     def __init__(self, enable: bool = True, duration_s_range: tuple[float, float] = (120.0, 300.0)):
         self.enable = enable
+        self.rng = random.Random(
+            random.getrandbits(32)
+        )  # own stream so eval can pin events per seed
         self.duration_s_range = duration_s_range
         self._active_until: dict[int, float] = {}
 
@@ -34,6 +37,8 @@ class EmergencyEventManager:
             if edge_index in self._active_until or edge.emergency_rate_per_hour <= 0:
                 continue
             trigger_prob = edge.emergency_rate_per_hour * dt / 3600.0
-            if random.random() < trigger_prob:
+            if self.rng.random() < trigger_prob:
                 edge.emergency_active = True
-                self._active_until[edge_index] = current_time + random.uniform(*self.duration_s_range)
+                self._active_until[edge_index] = current_time + self.rng.uniform(
+                    *self.duration_s_range
+                )

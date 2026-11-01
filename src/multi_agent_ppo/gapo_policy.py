@@ -1,8 +1,10 @@
+from functools import partial
 from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .debiasing import ComprehensiveDebiasing
 from .gapo_attention import GAPOAttentionModule
@@ -39,6 +41,7 @@ class GAPOPolicyNetwork(nn.Module):
         self.use_debiasing = use_debiasing
         self.sku_embed_dim = sku_embed_dim
         self.sku_feat_dim = sku_feat_dim
+        self.max_graph_batch_size = 32
 
         self.graph_encoder = GraphEncoder(
             node_continuous_dim=node_continuous_dim,
@@ -246,6 +249,41 @@ class GAPOPolicyNetwork(nn.Module):
         return action, log_prob, action_probs.cpu().tolist(), entropy
 
     def evaluate_actions(
+        self,
+        state_dicts: List[Dict[str, torch.Tensor]],
+        actions: torch.Tensor,
+        robot_masks: Optional[List[torch.Tensor | None]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Bound graph batches while retaining the full PPO objective and sample order."""
+        if len(state_dicts) <= self.max_graph_batch_size:
+            return self._evaluate_actions_batch(state_dicts, actions, robot_masks)
+
+        chunks = []
+        for start in range(0, len(state_dicts), self.max_graph_batch_size):
+            stop = start + self.max_graph_batch_size
+            evaluate_chunk = partial(
+                self._evaluate_actions_batch,
+                state_dicts[start:stop],
+                robot_masks=robot_masks[start:stop] if robot_masks is not None else None,
+            )
+            # Recompute activations in backward rather than holding every graph's intermediates.
+            if torch.is_grad_enabled():
+                result = checkpoint(evaluate_chunk, actions[start:stop], use_reentrant=False)
+            else:
+                result = evaluate_chunk(actions[start:stop])
+            chunks.append(result)
+
+        logprobs, values, entropies, logits, graph, fleet = zip(*chunks)
+        return (
+            torch.cat(logprobs),
+            torch.cat(values),
+            torch.cat(entropies),
+            torch.cat(logits),
+            torch.cat(graph),
+            torch.cat(fleet),
+        )
+
+    def _evaluate_actions_batch(
         self,
         state_dicts: List[Dict[str, torch.Tensor]],
         actions: torch.Tensor,

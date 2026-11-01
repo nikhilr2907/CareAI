@@ -16,13 +16,16 @@ utilities/**
 # Local virtualenv
 .venv/
 
+# Local authoring tooling
+/.runtime/presentation_tools/
+
 # Keep the project README and the published docs site tracked despite the *.md rule above
 !README.md
 !docs/**/*.md
 !mkdocs.yml
 !.readthedocs.yaml
 
-# Local interview preparation (plans and demo visuals)
+# Local planning notes and demo visuals
 /docs/bsa_*
 
 # Digital twin front end (local only)
@@ -42,3 +45,6 @@ site/
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Local test scratch (not shared)
+tests/

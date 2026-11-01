@@ -50,6 +50,9 @@ class EquipmentTrafficManager:
 
     def __init__(self, enable: bool = True):
         self.enable = enable
+        self.rng = random.Random(
+            random.getrandbits(32)
+        )  # own stream so eval can pin events per seed
         self._active: list[tuple[int, str, float]] = []  # (edge_index, category, end_time)
 
     def _time_multiplier(self, category: str, current_time: float) -> float:
@@ -80,9 +83,9 @@ class EquipmentTrafficManager:
             for category, default_rate in self._DEFAULT_BASE_RATE.items():
                 rate = edge.equipment_base_rate.get(category, default_rate)
                 rate *= self._time_multiplier(category, current_time)
-                if random.random() < rate * dt / 3600.0:
+                if self.rng.random() < rate * dt / 3600.0:
                     edge.equipment_counts[category] = edge.equipment_counts.get(category, 0) + 1
-                    dwell = random.uniform(*self._DWELL_S[category])
+                    dwell = self.rng.uniform(*self._DWELL_S[category])
                     self._active.append((edge_index, category, current_time + dwell))
 
 

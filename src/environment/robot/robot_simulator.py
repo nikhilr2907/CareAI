@@ -55,7 +55,7 @@ class EdgeTraversalRecord:
             return self.expected_duration_s
         if self.max_v_ms <= 0:
             return 0.0
-        return self.distance_m / self.max_v_ms
+        return self.distance_m / min(self.max_v_ms, 0.5)
 
     @property
     def delay_factor(self) -> float:
@@ -90,9 +90,14 @@ class EdgeTraversalRecord:
                 self.time_of_day,
                 float(self.is_lift),
                 self.floor_delta,
-                self.equipment_equivalents if edge_module.INCLUDE_EQUIPMENT_EMERGENCY_FEATURES else 0.0,
-                float(self.emergency_active) if edge_module.INCLUDE_EQUIPMENT_EMERGENCY_FEATURES else 0.0,
+                self.equipment_equivalents
+                if edge_module.INCLUDE_EQUIPMENT_EMERGENCY_FEATURES
+                else 0.0,
+                float(self.emergency_active)
+                if edge_module.INCLUDE_EQUIPMENT_EMERGENCY_FEATURES
+                else 0.0,
                 float(self.has_patient_bed),
+                self.base_traversal_time,
             ],
             dtype=np.float32,
         )
@@ -319,7 +324,9 @@ class RobotSimulator:
         assert self._transit_remaining_s is not None
         self._transit_remaining_s = max(0.0, self._transit_remaining_s - time_delta)
         self.edge_progress = (
-            1.0 - self._transit_remaining_s / self._transit_total_s if self._transit_total_s > 0 else 1.0
+            1.0 - self._transit_remaining_s / self._transit_total_s
+            if self._transit_total_s > 0
+            else 1.0
         )
         self.velocity_ms = 0.0
 
@@ -342,7 +349,10 @@ class RobotSimulator:
             self.velocity_ms = 0.0
             return
 
-        if self.velocity_ms > 0 and np.random.random() < self._STUCK_TRIGGER_RATE_PER_S * time_delta:
+        if (
+            self.velocity_ms > 0
+            and np.random.random() < self._STUCK_TRIGGER_RATE_PER_S * time_delta
+        ):
             self._stuck_remaining_s = float(np.random.uniform(*self._STUCK_DURATION_RANGE_S))
             self.velocity_ms = 0.0
             return
@@ -456,12 +466,16 @@ class RobotSimulator:
         from_node = self.graph_state.get_node_by_index(from_idx)
         to_node = self.graph_state.get_node_by_index(to_idx)
 
+        fallback: Optional[int] = None
         for i, edge in enumerate(self.graph_state.edges):
             if (edge.from_node == from_node.node_id and edge.to_node == to_node.node_id) or (
                 edge.from_node == to_node.node_id and edge.to_node == from_node.node_id
             ):
-                return i
-        return None
+                if edge.is_robot_accessible():
+                    return i
+                if fallback is None:
+                    fallback = i
+        return fallback
 
     def _find_nearest_node(self, x: float, y: float) -> int:
         min_dist = float("inf")

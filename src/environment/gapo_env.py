@@ -1,4 +1,5 @@
 import logging
+import random
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -43,6 +44,7 @@ class GAPOTaskAssignmentEnv:
         robot_max_capacity: int = 12,
         fleet_event_logger: Optional["FleetEventLogger"] = None,
         log_dir: Optional[str] = None,
+        edge_cost_manager: Optional["EdgeCostManager"] = None,
     ):
         super(GAPOTaskAssignmentEnv, self).__init__()
 
@@ -90,7 +92,11 @@ class GAPOTaskAssignmentEnv:
         else:
             self.task_creation_actor = None
 
-        self.edge_cost_manager = EdgeCostManager(
+        self.learn_edge_costs = True  # eval turns this off so rollouts never train the cost model
+        self.demand_rng = np.random.RandomState(
+            np.random.randint(2**31 - 1)
+        )  # stochastic task stream
+        self.edge_cost_manager = edge_cost_manager or EdgeCostManager(
             hidden_dim=64,
             lr=1e-3,
             risk_sensitivity=0.5,
@@ -186,8 +192,13 @@ class GAPOTaskAssignmentEnv:
         for i in range(self.num_robots):
             self.telemetry_noise_manager.reset_robot(i, current_time=self.current_time)
 
+        initial_nodes = self._active_graph.robot_initial_nodes
         for i in range(self.num_robots):
-            initial_node = np.random.randint(0, self.num_nodes)
+            initial_node = (
+                initial_nodes[i % len(initial_nodes)]
+                if initial_nodes
+                else np.random.randint(0, self.num_nodes)
+            )
 
             simulator = RobotSimulator(
                 i, self.graph_state, initial_node, max_capacity=self.robot_max_capacity
@@ -238,7 +249,11 @@ class GAPOTaskAssignmentEnv:
                 else:
                     # Fallback when no SKU candidate exists: random hospital ad-hoc/returns/emergency task.
                     ad_hoc, self.next_task_id = generate_random_ad_hoc_tasks(
-                        self.graph_state, self.current_time, 1, self.next_task_id
+                        self.graph_state,
+                        self.current_time,
+                        1,
+                        self.next_task_id,
+                        rng=self.demand_rng,
                     )
                     if ad_hoc:
                         ad_hoc[0].source = "random_adhoc_fallback"
@@ -367,7 +382,7 @@ class GAPOTaskAssignmentEnv:
 
         expected_events = self.stochastic_tasks_per_hour * max(float(dt), 0.0) / 3600.0
         p_create = min(max(expected_events, 0.0), 1.0)
-        if np.random.random() >= p_create:
+        if self.demand_rng.random() >= p_create:
             return
 
         new_task = None
@@ -388,7 +403,7 @@ class GAPOTaskAssignmentEnv:
             return
 
         ad_hoc, self.next_task_id = generate_random_ad_hoc_tasks(
-            self.graph_state, self.current_time, 1, self.next_task_id
+            self.graph_state, self.current_time, 1, self.next_task_id, rng=self.demand_rng
         )
         if ad_hoc:
             ad_hoc[0].source = "random_adhoc_fallback"
@@ -403,7 +418,7 @@ class GAPOTaskAssignmentEnv:
         if robot_id in self._offline_robots:
             return []
 
-        if self._should_robot_charge(robot_id):
+        if self._is_robot_charging(robot_id) or self._should_robot_charge(robot_id):
             return []
 
         robot = self.robots[robot_id]
@@ -545,6 +560,13 @@ class GAPOTaskAssignmentEnv:
             raise RuntimeError("This operation requires a simulated robot")
         return simulator
 
+    def _is_robot_charging(self, robot_id: int) -> bool:
+        """Keep charge trips unavailable until docking and charging have finished."""
+        simulator = self.robot_simulators[robot_id]
+        return robot_id in self._robots_routing_to_charge or (
+            simulator.is_charging if simulator is not None else self.robots[robot_id].is_charging
+        )
+
     def _update_robot_positions(self, dt: float):
         """Move robots along their planned paths and apply telemetry noise each step."""
         for robot_id, due in list(self._rescue_due.items()):
@@ -568,7 +590,11 @@ class GAPOTaskAssignmentEnv:
             num_nodes = len(self._active_graph.nodes) if self.graph_state else 0
             num_edges = len(self._active_graph.edges) if self.graph_state else 0
             noisy_telemetry = self.telemetry_noise_manager.apply_noise(
-                telemetry, self.current_time, dt_seconds=dt, num_nodes=num_nodes, num_edges=num_edges
+                telemetry,
+                self.current_time,
+                dt_seconds=dt,
+                num_nodes=num_nodes,
+                num_edges=num_edges,
             )
 
             if prev_edge_idx is not None and simulator.current_edge_index != prev_edge_idx:
@@ -689,20 +715,25 @@ class GAPOTaskAssignmentEnv:
                     self._send_robot_to_charge(robot_id)
 
     def _check_task_completions(self) -> List[Task]:
-        """Check if any robots have arrived at their task's target node with no path remaining."""
+        """Complete active legs only after physical arrival at their own destination."""
         completed_tasks = []
 
         for robot, simulator in zip(self.robots, self.robot_simulators):
             if simulator is None:
                 raise RuntimeError("This operation requires a simulated robot")
+            task = robot.current_task
             if (
-                robot.current_task
-                and robot.current_node_index == robot.target_node_index
+                task is not None
+                and robot.robot_id not in self._offline_robots
+                and not self._is_robot_charging(robot.robot_id)
+                # A previous leg's cached target is not proof of this leg's arrival.
+                and simulator.current_node_index == task.to_location_index
+                and simulator.current_edge_index is None
+                and simulator.active_task_id == task.task_id
                 and not simulator.path_queue
                 and simulator.current_target_node is None
+                and (task.leg_type != "dropoff" or robot.is_pickup_complete(task.task_id))
             ):
-                task = robot.current_task
-
                 # Refresh live demand-side stock at the exact event moment so downstream
                 # logging can distinguish assignment-time stock from pickup/dropoff stock.
                 if task.task_type == "replenishment" and task.sku_id and task.leg_type == "pickup":
@@ -1019,10 +1050,14 @@ class GAPOTaskAssignmentEnv:
         task.demand_location_index = demand_idx
 
     def get_robot_availability_mask(self, task: Task | None = None) -> np.ndarray:
-        """Mask out robots assign_task_to_robot() would reject outright (offline or needing to charge)."""
+        """Exclude offline robots, charge trips, docking and batteries needing a recharge."""
         mask = np.ones(len(self.robots), dtype=bool)
         for rid in range(len(self.robots)):
-            if rid in self._offline_robots or self._should_robot_charge(rid):
+            if (
+                rid in self._offline_robots
+                or self._is_robot_charging(rid)
+                or self._should_robot_charge(rid)
+            ):
                 mask[rid] = False
         return mask
 
@@ -1244,10 +1279,11 @@ class GAPOTaskAssignmentEnv:
 
             if from_idx is not None and to_idx is not None:
                 edge_index.append([from_idx, to_idx])
-                edge_index.append([to_idx, from_idx])  # Undirected
 
         if edge_index:
-            return np.array(edge_index, dtype=np.int64).T
+            # Forward then reverse block, matching edge_features in _get_state_dict().
+            forward_edges = np.array(edge_index, dtype=np.int64)
+            return np.vstack([forward_edges, forward_edges[:, ::-1]]).T
         else:
             # Empty graph: self-loops avoid a degenerate GNN input.
             return np.array([[i, i] for i in range(self.num_nodes)], dtype=np.int64).T
@@ -1306,8 +1342,7 @@ class GAPOTaskAssignmentEnv:
             edge.approaching_robot_count = self._count_approaching_robots(edge_idx)
 
     def _find_nearest_node(self, x, y, floor: int | None = None):
-        """Nearest node to (x, y), restricted to `floor` when given so a multi-floor graph can't
-        snap a robot to a node directly below/above it on a different floor."""
+        """Nearest node to (x, y), restricted to `floor` when given to avoid cross-floor snaps."""
         min_dist = float("inf")
         nearest_idx = 0
 
@@ -1329,7 +1364,7 @@ class GAPOTaskAssignmentEnv:
             records = simulator.get_and_clear_traversal_records()
             all_records.extend(records)
 
-        if all_records:
+        if all_records and self.learn_edge_costs:
             self.edge_cost_manager.add_traversal_records(all_records)
 
     def _build_covered_replenishment_keys(self) -> set:
@@ -1421,11 +1456,23 @@ class GAPOTaskAssignmentEnv:
         if not hub_indices:
             return False
 
-        from .graph_helpers import estimate_travel_distance
+        from .graph_helpers import estimate_energy_distances
 
-        min_dist = min(estimate_travel_distance(robot, h, self.graph_state) for h in hub_indices)
+        min_dist = (
+            0.0
+            if robot.current_node_index in hub_indices
+            else min(
+                estimate_energy_distances(
+                    robot,
+                    hub_indices,
+                    self.graph_state,
+                    current_target_node=simulator.current_target_node,
+                )
+            )
+        )
         battery_needed = (
-            self.battery_reserve + min_dist * simulator.battery_drain_rate * self.battery_safety_margin
+            self.battery_reserve
+            + min_dist * simulator.battery_drain_rate * self.battery_safety_margin
         )
         return simulator.battery_level <= battery_needed
 
@@ -1477,18 +1524,27 @@ class GAPOTaskAssignmentEnv:
     def _nearest_hub_index(self, robot_id: int) -> int:
         robot = self.robots[robot_id]
         hub_indices = self._get_hub_node_indices()
-        from .graph_helpers import estimate_travel_distance
+        from .graph_helpers import estimate_energy_distances
 
-        return min(hub_indices, key=lambda h: estimate_travel_distance(robot, h, self.graph_state))
+        distances = estimate_energy_distances(
+            robot,
+            hub_indices,
+            self.graph_state,
+            current_target_node=self._require_simulator(robot_id).current_target_node,
+        )
+        return hub_indices[min(range(len(hub_indices)), key=distances.__getitem__)]
 
     def _send_robot_to_charge(self, robot_id: int):
         simulator = self._require_simulator(robot_id)
         hub_idx = self._nearest_hub_index(robot_id)
         self._release_unstarted_tasks(self.robots[robot_id])
 
-        mid_edge = simulator.current_edge_index is not None and simulator.current_target_node is not None
+        mid_edge = (
+            simulator.current_edge_index is not None and simulator.current_target_node is not None
+        )
         # Mid-edge: finish the current edge and route on from the node ahead, rather than restarting it.
         start_node = simulator.current_target_node if mid_edge else simulator.current_node_index
+        assert start_node is not None
         path, _ = dijkstra_shortest_path(
             start_node,
             hub_idx,
@@ -1548,6 +1604,14 @@ class GAPOTaskAssignmentEnv:
 
         self._offline_robots.add(robot_id)
         self._robots_routing_to_charge.discard(robot_id)
+
+    def seed_exogenous(self, seed: int):
+        """Pin demand and corridor events to a seed so paired runs face the same world whatever the robots do."""
+        self.demand_rng = np.random.RandomState(seed)
+        self.emergency_event_manager.rng = random.Random(seed + 1)
+        self.equipment_traffic_manager.rng = random.Random(seed + 2)
+        self.telemetry_noise_manager.rng = np.random.RandomState(seed + 3)
+        self.congestion_randomizer.rng = random.Random(seed + 4)
 
     def bring_robot_online(self, robot_id: int):
         self._offline_robots.discard(robot_id)

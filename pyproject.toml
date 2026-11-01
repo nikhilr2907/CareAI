@@ -13,6 +13,7 @@ indent-style = "space"
 
 [tool.mypy]
 python_version = "3.13"
+mypy_path = "configs"
 files = ["src", "scripts", "run_training.py", "run_training_real.py", "run_deployment.py", "run_real_deployment.py"]
 check_untyped_defs = true
 follow_imports = "silent"

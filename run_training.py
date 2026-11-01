@@ -9,6 +9,7 @@ from src.analytics.realtime_collector import RealtimeAnalyticsCollector
 from src.environment.graph.config_loader import list_available_configs
 from src.multi_agent_ppo.gapo_ppo import GAPOPPO, Memory
 from src.utils.decision_logger import DecisionLogger
+from src.utils.evaluation_metrics import append_training_metrics, unfinished_tasks
 from src.utils.fleet_event_logger import FleetEventLogger
 from src.utils.policy_inspector import PolicyInspector
 from src.utils.ranking_snapshot_logger import RankingSnapshotLogger
@@ -18,9 +19,11 @@ from src.utils.training_utils import (
     apply_consumption_scale,
     create_env_from_config_file,
     load_curriculum_from_configs,
+    log_eval_comparison,
     log_gpu_memory,
     parse_args,
     run_evaluation,
+    score_and_resort_robot_queues,
     select_nearest_robot,
     setup_logging_and_output,
 )
@@ -28,6 +31,8 @@ from src.utils.training_utils import (
 
 def main():
     args = parse_args()
+    if args.checkpoint and not Path(args.checkpoint).is_file():
+        raise FileNotFoundError(f"Checkpoint file not found: {args.checkpoint}")
 
     logger, output_dir, _ = setup_logging_and_output(args)
 
@@ -182,9 +187,23 @@ def main():
 
     logger.info("=" * 80)
 
-    def create_env_with_config(config_idx):
-        """Create environment from curriculum config at the given index."""
+    def create_env_with_config(config_idx, for_eval=False, edge_cost_manager=None):
+        """Create environment from curriculum config at the given index; eval envs get no loggers or learned demand."""
         config_path, config_desc = curriculum_configs[config_idx]
+        if for_eval:
+            env, _ = create_env_from_config_file(
+                config_path,
+                num_robots=num_robots,
+                max_episode_time=max_episode_time,
+                timestep_seconds=timestep_seconds,
+                stochastic_tasks_per_hour=stochastic_tasks_per_hour,
+                stochastic_task_cap_per_hour=stochastic_task_cap_per_hour,
+                initial_stochastic_tasks=initial_stochastic_tasks,
+                use_task_creation_actor=False,
+                edge_cost_manager=edge_cost_manager,
+            )
+            return env, config_desc
+
         label = (
             f"Config {config_idx + 1}/{len(curriculum_configs)}: {config_desc}"
             if use_curriculum
@@ -271,6 +290,27 @@ def main():
         device=device,
         logger=logger,
     )
+    if args.checkpoint:
+        ppo.load(str(Path(args.checkpoint).resolve()), edge_cost_manager=env.edge_cost_manager)
+        logger.info(
+            "Warm restart from %s: restored policy, available optimizer and edge-cost state. "
+            "Running %s additional iterations on a fresh simulation; iteration counters, "
+            "warmup schedules and PPO rollout buffers restart; saved edge-cost replay is restored. "
+            "This is not an exact simulation resume.",
+            args.checkpoint,
+            max_training_iterations,
+        )
+        logger.info(
+            "Optimizer learning rates after checkpoint load (saved rates retained when present): %s",
+            [group["lr"] for group in ppo.optimizer.param_groups],
+        )
+        if ppo.task_creation_actor is None:
+            logger.info("Task creation actor disabled; any saved actor state is ignored.")
+    initial_checkpoint = checkpoint_dir / "gapo_initial.pth"
+    ppo.save(str(initial_checkpoint), edge_cost_manager=env.edge_cost_manager)
+    logger.info(
+        "Saved initial policy for matched learning-curve evaluation: %s", initial_checkpoint
+    )
     policy_params = sum(p.numel() for p in ppo.policy.parameters())
     policy_old_params = sum(p.numel() for p in ppo.policy_old.parameters())
     edge_cost_params = 0
@@ -351,26 +391,9 @@ def main():
                 )
 
             # Re-score and re-sort each robot's queued tasks (keep current task fixed)
-            for robot in env.robots:
-                all_tasks = robot.task_queue[1:] + robot.overflow_queue
-                if all_tasks:
-                    task_features = np.stack([t.get_features(env.current_time) for t in all_tasks])
-                    task_features_tensor = torch.tensor(task_features, dtype=torch.float32).to(
-                        ppo.device
-                    )
-                    state_tensor = ppo._state_dict_to_tensor(state_dict)
-                    with torch.no_grad():
-                        graph_emb, fleet_emb = ppo.policy_old.encode_context(state_tensor)
-                        scores = (
-                            ppo.policy_old.score_tasks(task_features_tensor, graph_emb, fleet_emb)
-                            .cpu()
-                            .numpy()
-                        )
-                    for task, score in zip(all_tasks, scores):
-                        task.learned_score = float(score)
-                    robot.resort_queue()
-                    robot.resort_overflow()
+            score_and_resort_robot_queues(env, ppo, state_dict)
 
+            for robot in env.robots:
                 robot.enforce_capacity_limits()
                 robot.promote_from_overflow()
 
@@ -378,6 +401,8 @@ def main():
             step_memory_indices = []  # Track memory indices for this step's assignments
             while len(env.pending_tasks) > 0 and assignments_this_step < max_assignments_per_step:
                 task = env.pending_tasks[0]
+                # Ranking can change the current task since the preceding env.step().
+                state_dict = env._get_state_dict()
                 robot_mask = env.get_robot_availability_mask(task)
                 if not robot_mask.any():
                     # No robot can take work this step — leave the task pending rather than force an assignment.
@@ -475,7 +500,6 @@ def main():
                     num_assignments,
                     len(memory.actions),
                 )
-                state_dict = env._get_state_dict()
                 memory.rewards.append(0.0)
                 memory.is_terminals.append(False)
 
@@ -636,6 +660,37 @@ def main():
         iteration_rewards.append(iteration_reward)
         config_rewards.append(iteration_reward)
         running_reward = 0.05 * iteration_reward + (1 - 0.05) * running_reward
+        _, _, unfinished = unfinished_tasks(env)
+        current_losses = ppo.get_last_loss_info() if buffer_size >= 2 else {}
+        edge_stats = env.edge_cost_manager.get_stats()
+        append_training_metrics(
+            output_dir / "logs" / "training_iterations.csv",
+            {
+                "iteration": iteration,
+                "sim_hours": env.current_time / 3600,
+                "wall_seconds": time.time() - start_time,
+                "iteration_seconds": iteration_time,
+                "reward": iteration_reward,
+                "completed": len(env.completed_tasks),
+                "total_unfinished": len(unfinished),
+                "assignments": num_assignments,
+                "ppo_updated": buffer_size >= 2,
+                "buffer_size": buffer_size,
+                **{
+                    key: current_losses.get(key)
+                    for key in (
+                        "total_loss",
+                        "actor_loss",
+                        "critic_loss",
+                        "entropy_loss",
+                        "grad_norm",
+                    )
+                },
+                "edge_records": edge_stats["total_records"],
+                "edge_train_steps": edge_stats["total_train_steps"],
+                "edge_nll": edge_stats["avg_recent_loss"],
+            },
+        )
         if iteration_completion_times:
             completion_time_history.extend(iteration_completion_times)
 
@@ -823,12 +878,14 @@ def main():
                     logger.info(f"  EdgeCost warmup: {ec['buffer_size']}/100 records ({pct:.0f}%)")
 
             if args.eval_interval > 0 and iteration % args.eval_interval == 0:
-                eval_metrics = []
-                baseline_metrics = []
+                eval_rows = []
                 for seed in args.eval_seeds:
-                    eval_env, _ = create_env_with_config(current_config_idx)
-                    metrics = run_evaluation(
-                        eval_env,
+                    # Policy side runs the full learned system, including the trained edge-cost model (read-only).
+                    policy_env, _ = create_env_with_config(
+                        current_config_idx, for_eval=True, edge_cost_manager=env.edge_cost_manager
+                    )
+                    policy_metrics = run_evaluation(
+                        policy_env,
                         args.eval_steps,
                         seed,
                         ppo,
@@ -837,9 +894,8 @@ def main():
                         reward_clip,
                         use_baseline=False,
                     )
-                    eval_metrics.append(metrics)
-                    baseline_env, _ = create_env_with_config(current_config_idx)
-                    baseline = run_evaluation(
+                    baseline_env, _ = create_env_with_config(current_config_idx, for_eval=True)
+                    baseline_metrics = run_evaluation(
                         baseline_env,
                         args.eval_steps,
                         seed,
@@ -849,44 +905,10 @@ def main():
                         reward_clip,
                         use_baseline=True,
                     )
-                    baseline_metrics.append(baseline)
-                if eval_metrics:
-                    avg_eval_reward = float(np.mean([m["reward"] for m in eval_metrics]))
-                    avg_eval_completed = float(np.mean([m["completed"] for m in eval_metrics]))
-                    avg_eval_pending = float(np.mean([m["pending"] for m in eval_metrics]))
-                    avg_eval_hours = float(np.mean([m["sim_hours"] for m in eval_metrics]))
-                    avg_eval_on_time = float(
-                        np.mean([m["completed_on_time"] for m in eval_metrics])
-                    )
-                    avg_eval_late = float(np.mean([m["completed_late"] for m in eval_metrics]))
-                    avg_eval_late_assign = float(
-                        np.mean(
-                            [
-                                (m["late_at_assignment"] / max(m["assigned_total"], 1))
-                                for m in eval_metrics
-                            ]
-                        )
-                    )
-                    rewards = np.array([m["reward"] for m in eval_metrics])
-                    p10 = float(np.percentile(rewards, 10))
-                    p50 = float(np.percentile(rewards, 50))
-                    p90 = float(np.percentile(rewards, 90))
-                    baseline_reward = (
-                        float(np.mean([m["reward"] for m in baseline_metrics]))
-                        if baseline_metrics
-                        else 0.0
-                    )
-                    reward_delta = avg_eval_reward - baseline_reward
-                    logger.info(
-                        f"  Eval (fixed seeds): reward={avg_eval_reward:.2f} "
-                        f"completed={avg_eval_completed:.1f} pending={avg_eval_pending:.1f} "
-                        f"on_time={avg_eval_on_time:.1f} late={avg_eval_late:.1f} "
-                        f"late_at_assign={avg_eval_late_assign:.3f} sim_hours={avg_eval_hours:.2f}"
-                    )
-                    logger.info(
-                        f"  Eval Reward Dist: p10={p10:.2f} p50={p50:.2f} p90={p90:.2f} "
-                        f"baseline={baseline_reward:.2f} delta={reward_delta:.2f}"
-                    )
+                    eval_rows.append((seed, policy_metrics, baseline_metrics))
+                log_eval_comparison(
+                    eval_rows, iteration, output_dir / "logs" / "eval_comparison.csv", logger
+                )
 
             if iteration % (log_interval * 10) == 0:
                 log_gpu_memory(logger)

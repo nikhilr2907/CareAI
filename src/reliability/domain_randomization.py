@@ -24,10 +24,14 @@ class CongestionRandomizer:
         narrow_threshold: float = 0.4,
     ):
         self.enable = enable
+        self.rng = random.Random()  # own stream so eval can pin events per seed
         self.widen_threshold = widen_threshold
         self.narrow_threshold = narrow_threshold
-        self.ranges = {name: (default, default) for name, (_, default, _, _, _) in self._SPECS.items()}
-        self._success_history: deque = deque(maxlen=success_window)
+        self.ranges = {
+            name: (default, default) for name, (_, default, _, _, _) in self._SPECS.items()
+        }
+        self._success_window = success_window
+        self._success_history: deque[float] = deque(maxlen=success_window)
         self.last_params: dict[str, float] = {
             name: default for name, (_, default, _, _, _) in self._SPECS.items()
         }
@@ -36,7 +40,7 @@ class CongestionRandomizer:
         if not self.enable:
             return dict(self.last_params)
 
-        params = {name: random.uniform(lo, hi) for name, (lo, hi) in self.ranges.items()}
+        params = {name: self.rng.uniform(lo, hi) for name, (lo, hi) in self.ranges.items()}
         self.last_params = params
         for edge in graph_state.edges:
             for name, value in params.items():
@@ -48,11 +52,11 @@ class CongestionRandomizer:
             return
 
         self._success_history.append(max(0.0, min(1.0, success)))
-        if len(self._success_history) < self._success_history.maxlen:
+        if len(self._success_history) < self._success_window:
             return
 
         avg_success = sum(self._success_history) / len(self._success_history)
-        name = random.choice(list(self._SPECS.keys()))
+        name = self.rng.choice(list(self._SPECS.keys()))
         _, default, abs_min, abs_max, step = self._SPECS[name]
         lo, hi = self.ranges[name]
 

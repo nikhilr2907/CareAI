@@ -101,7 +101,7 @@ class PolicyInspector:
 
         if grad_norm > 10:
             logger.warning(
-                f"  [WARNING] Exploding gradients (norm={grad_norm:.2f}) - reducing learning rate!"
+                f"  [WARNING] High gradient norm ({grad_norm:.2f}); inspect training stability."
             )
 
         if actor_loss == 0.0:

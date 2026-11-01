@@ -93,11 +93,23 @@ python run_deployment.py --config configs/revised_hospital_config_v3.json \
 
 Drop `--headless` for the pygame view. Run any script with `--help` for its full list of flags. Deployment on the 12-node config runs at roughly one simulated second per wall-clock second.
 
+Compare a trained policy against the nearest-robot baseline on held-out seeds:
+
+```bash
+PRESET=Pilot bash scripts/run_experiments.sh        # train, evaluate and summarise (Smoke | Pilot | Full)
+bash scripts/run_inference.sh CHECKPOINT             # evaluate an existing checkpoint only
+bash scripts/continue_training.sh CHECKPOINT         # warm-restart training, then evaluate
+python scripts/run_demo.py --help                    # record a seeded evaluation as a GIF
+```
+
+Set `PYTHON` to choose the interpreter. Results land in `outputs/` with per-task and per-robot CSVs, and `scripts/summarize_experiments.py` aggregates them.
+
 ## Repository layout
 
 ```text
 run_training.py              Simulation PPO training
 run_deployment.py            Simulation inference, optional pygame view
+scripts/                     Experiment runners, demo recorder, config generators
 configs/                     Hospital layout and demand configuration
 src/environment/             Graph, robots, tasks and the environment
 src/multi_agent_ppo/         Policy, encoders, attention, PPO, learned edge cost, task creation

@@ -2,7 +2,8 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 import pygame
-import torch
+
+from src.utils.training_utils import score_and_resort_robot_queues
 
 
 def _get_node_center(node) -> Tuple[float, float]:
@@ -319,32 +320,8 @@ def rank_pending_tasks(env, ppo):
 
 
 def rescore_robot_queues(env, ppo):
-    graph_emb = None
-    fleet_emb = None
-    if ppo is not None:
-        state_dict = env._get_state_dict()
-        state_tensor = ppo._state_dict_to_tensor(state_dict)
-        with torch.no_grad():
-            graph_emb, fleet_emb = ppo.policy.encode_context(state_tensor)
-
+    score_and_resort_robot_queues(env, ppo)
     for robot in env.robots:
-        all_tasks = robot.task_queue[1:] + robot.overflow_queue
-        if ppo is not None and all_tasks:
-            task_features = np.stack([t.get_features(env.current_time) for t in all_tasks])
-            task_features_tensor = torch.tensor(task_features, dtype=torch.float32).to(ppo.device)
-            with torch.no_grad():
-                scores = (
-                    ppo.policy.score_tasks(task_features_tensor, graph_emb, fleet_emb).cpu().numpy()
-                )
-            for task, score in zip(all_tasks, scores):
-                task.learned_score = float(score)
-            robot.resort_queue()
-            robot.resort_overflow()
-        elif ppo is None:
-            # Keep queue ordering deterministic in heuristic simulation mode.
-            robot.resort_queue()
-            robot.resort_overflow()
-
         # Capacity/overflow behavior must hold regardless of PPO usage.
         robot.enforce_capacity_limits()
         robot.promote_from_overflow()

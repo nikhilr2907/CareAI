@@ -11,6 +11,7 @@ class TelemetryEffectsManager:
     ):
         self.enable = enable
         self.graph_bounds = graph_bounds  # (min_x, max_x, min_y, max_y)
+        self.rng = np.random.RandomState()  # own stream so eval can pin events per seed
         self._drift_rates: dict[int, tuple[float, float, float]] = {}
         self._wiener_state: dict[int, tuple[float, float, float]] = {}
         self._last_landmark_time: dict[int, float] = {}
@@ -24,9 +25,9 @@ class TelemetryEffectsManager:
     def reset_robot(self, robot_id: int, current_time: float = 0.0) -> None:
         """Sample this robot's dead-reckoning drift rate once per episode (a hardware property)."""
         self._drift_rates[robot_id] = (
-            float(np.random.normal(0, 0.075)),
-            float(np.random.normal(0, 0.075)),
-            float(np.random.normal(0, 1.5)),
+            float(self.rng.normal(0, 0.075)),
+            float(self.rng.normal(0, 0.075)),
+            float(self.rng.normal(0, 1.5)),
         )
         self.mark_landmark(robot_id, current_time)
 
@@ -58,23 +59,25 @@ class TelemetryEffectsManager:
             )
             wx, wy, wh = self._wiener_state.get(telemetry.robot_id, (0.0, 0.0, 0.0))
             dt_minutes_sqrt = (max(dt_seconds, 0.0) / 60.0) ** 0.5
-            wx += np.random.normal(0, self._WIENER_SIGMA_POS * dt_minutes_sqrt)
-            wy += np.random.normal(0, self._WIENER_SIGMA_POS * dt_minutes_sqrt)
-            wh += np.random.normal(0, self._WIENER_SIGMA_HEADING_DEG * dt_minutes_sqrt)
+            wx += self.rng.normal(0, self._WIENER_SIGMA_POS * dt_minutes_sqrt)
+            wy += self.rng.normal(0, self._WIENER_SIGMA_POS * dt_minutes_sqrt)
+            wh += self.rng.normal(0, self._WIENER_SIGMA_HEADING_DEG * dt_minutes_sqrt)
             self._wiener_state[telemetry.robot_id] = (wx, wy, wh)
 
             telemetry.x += dx_rate * elapsed_minutes + wx
             telemetry.y += dy_rate * elapsed_minutes + wy
             telemetry.heading += np.deg2rad(heading_rate_deg * elapsed_minutes + wh)
-            telemetry.position_confidence = float(np.exp(-elapsed_minutes / self._CONFIDENCE_TAU_MIN))
+            telemetry.position_confidence = float(
+                np.exp(-elapsed_minutes / self._CONFIDENCE_TAU_MIN)
+            )
         else:
             telemetry.position_confidence = 1.0
 
         # 25% dropout rate (command didn't execute/wheel slip/sensor lag); otherwise add measurement noise
-        if np.random.random() < 0.25:
+        if self.rng.rand() < 0.25:
             telemetry.velocity_ms = 0.0
         else:
-            telemetry.velocity_ms = max(0.0, telemetry.velocity_ms + np.random.normal(0, 0.1))
+            telemetry.velocity_ms = max(0.0, telemetry.velocity_ms + self.rng.normal(0, 0.1))
 
         if self.graph_bounds is not None:
             min_x, max_x, min_y, max_y = self.graph_bounds

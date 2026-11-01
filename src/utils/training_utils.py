@@ -1,6 +1,9 @@
 import argparse
+import csv
+import hashlib
 import json
 import logging
+import random
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +20,8 @@ from src.environment.graph.config_loader import (
 )
 from src.environment.graph.edge import GraphEdge
 from src.environment.graph.graph_state import GraphState
+from src.environment.graph_helpers import validate_connectivity
+from src.utils.evaluation_metrics import EvaluationMetrics
 
 
 def parse_args():
@@ -283,7 +288,7 @@ def _build_graph_state(nodes, edge_pairs, meta) -> GraphState:
                 from_node=from_node.node_id,
                 to_node=to_node.node_id,
                 distance_m=float(detail.get("distance_m", distance)) if detail else distance,
-                corridor_width=1.9,
+                corridor_width=float(detail.get("corridor_width", 1.9)) if detail else 1.9,
                 entry_point=(from_node.center_x, from_node.center_y),
                 exit_point=(to_node.center_x, to_node.center_y),
                 max_v_ms=0.5,
@@ -292,15 +297,23 @@ def _build_graph_state(nodes, edge_pairs, meta) -> GraphState:
                 has_patient_bed=np.random.random() < 0.1,
                 edge_id=detail.get("edge_id") if detail else None,
                 mode=detail.get("mode") if detail else None,
+                bidirectional=detail.get("bidirectional", True) if detail else True,
                 floor_delta=int(detail.get("floor_delta", 0)) if detail else 0,
                 travel_time_model=detail.get("travel_time_model") if detail else None,
                 constraints=detail.get("constraints", "") if detail else "",
+                robot_restricted=detail.get("robot_restricted", False) if detail else False,
+                equipment_base_rate=dict(detail.get("equipment_base_rate", {})) if detail else {},
+                emergency_rate_per_hour=float(detail.get("emergency_rate_per_hour", 0.01))
+                if detail
+                else 0.01,
             )
         )
     graph_state.sku_database = meta.get("sku_database")
     graph_state.demand_profiles = meta.get("demand_profiles")
     graph_state.category_order = meta.get("category_order")
     graph_state.department_order = meta.get("department_order")
+    graph_state.robot_initial_nodes = meta.get("robot_initial_nodes")
+    validate_connectivity(graph_state)
     return graph_state
 
 
@@ -314,6 +327,8 @@ def create_env_from_config_file(
     initial_stochastic_tasks: int = 0,
     fleet_event_logger=None,
     log_dir=None,
+    use_task_creation_actor: bool = True,
+    edge_cost_manager=None,
 ):
     """Create a simulation environment from a config JSON file."""
     nodes, edge_pairs, meta = load_config_from_file(config_path)
@@ -329,9 +344,11 @@ def create_env_from_config_file(
         stochastic_tasks_per_hour=stochastic_tasks_per_hour,
         max_stochastic_tasks_per_hour=stochastic_task_cap_per_hour,
         initial_stochastic_tasks=initial_stochastic_tasks,
+        use_task_creation_actor=use_task_creation_actor,
         robot_max_capacity=robot_max_capacity,
         fleet_event_logger=fleet_event_logger,
         log_dir=log_dir,
+        edge_cost_manager=edge_cost_manager,
     )
     env.graph_state = graph_state
     env._custom_graph_state = graph_state
@@ -481,92 +498,198 @@ def run_evaluation(
     timesteps_per_decision,
     reward_clip,
     use_baseline=False,
+    output_dir=None,
+    on_step=None,
 ):
-    """Run a fixed-seed evaluation rollout (greedy policy or baseline)."""
+    """Evaluate without changing the training process's random-number streams."""
+    saved = (random.getstate(), np.random.get_state(), torch.random.get_rng_state())
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    model = policy.policy if policy is not None else None
+    was_training = model.training if model is not None else None
+    if model is not None:
+        model.eval()
+    try:
+        return _evaluation_rollout(
+            eval_env,
+            eval_steps,
+            eval_seed,
+            policy,
+            max_assignments_per_step,
+            timesteps_per_decision,
+            reward_clip,
+            use_baseline,
+            output_dir,
+            on_step,
+        )
+    finally:
+        random.setstate(saved[0])
+        np.random.set_state(saved[1])
+        torch.random.set_rng_state(saved[2])
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
+        if model is not None:
+            model.train(bool(was_training))
+
+
+def _evaluation_rollout(
+    eval_env,
+    eval_steps,
+    eval_seed,
+    policy,
+    max_assignments_per_step,
+    timesteps_per_decision,
+    reward_clip,
+    use_baseline,
+    output_dir,
+    on_step=None,
+):
+    """Measure a single finite horizon; count full deliveries rather than pickup legs."""
+    if eval_steps <= 0 or timesteps_per_decision <= 0:
+        raise ValueError("Evaluation steps and decision interval must be positive")
+    if use_baseline and eval_env.edge_cost_manager.using_learned_model:
+        raise ValueError("Baseline evaluation requires a fresh, untrained edge-cost manager")
     torch.manual_seed(eval_seed)
     np.random.seed(eval_seed)
+    random.seed(eval_seed)
+    eval_env.seed_exogenous(eval_seed)
+    initial_rng = np.random.RandomState(eval_seed)
+    for edge in eval_env.graph_state.edges:
+        edge.clutter_level = float(initial_rng.random_sample() * 0.3)
+        edge.has_patient_bed = bool(initial_rng.random_sample() < 0.1)
+    eval_env.learn_edge_costs = False
     state = eval_env.reset()
-    eval_reward = 0.0
-    eval_assignments = 0
-    late_at_assignment = 0
-    assigned_total = 0
-    completed_on_time = 0
-    completed_late = 0
-    for _ in range(eval_steps):
-        if eval_env.pending_tasks:
-            eval_env.pending_tasks = policy.score_and_rank_tasks(
-                eval_env.pending_tasks,
-                state,
-                eval_env.current_time,
-                temperature=0.0,
-            )
-
-        for robot in eval_env.robots:
-            all_tasks = robot.task_queue[1:] + robot.overflow_queue
-            if all_tasks:
-                task_features = np.stack([t.get_features(eval_env.current_time) for t in all_tasks])
-                task_features_tensor = torch.tensor(task_features, dtype=torch.float32).to(
-                    policy.device
-                )
-                with torch.no_grad():
-                    state_tensor = policy._state_dict_to_tensor(state)
-                    graph_emb, fleet_emb = policy.policy_old.encode_context(state_tensor)
-                    scores = (
-                        policy.policy_old.score_tasks(task_features_tensor, graph_emb, fleet_emb)
-                        .cpu()
-                        .numpy()
-                    )
-                for task, score in zip(all_tasks, scores):
-                    task.learned_score = float(score)
-                robot.resort_queue()
-                robot.resort_overflow()
-            robot.enforce_capacity_limits()
-            robot.promote_from_overflow()
-
-        assignments_this_step = 0
-        while eval_env.pending_tasks and assignments_this_step < max_assignments_per_step:
-            task = eval_env.pending_tasks[0]
-            robot_mask = eval_env.get_robot_availability_mask(task)
-            if not robot_mask.any():
-                break
-            if use_baseline:
-                action = select_nearest_robot(
-                    task, eval_env.robots, eval_env.graph_state, robot_mask
-                )
-            else:
-                action, _, _ = policy.select_action_greedy(eval_env._get_state_dict(), robot_mask)
-            if not eval_env.assign_task_to_robot(action, task):
-                break
-            eval_assignments += 1
-            assignments_this_step += 1
-            assigned_total += 1
-            if task.get_time_to_deadline(eval_env.current_time) < 0:
-                late_at_assignment += 1
-
-        prev_completed = len(eval_env.completed_tasks)
-        state, step_reward, done, _ = eval_env.step(dt=timesteps_per_decision)
-        if reward_clip is not None and reward_clip > 0:
-            step_reward = float(np.clip(step_reward, -reward_clip, reward_clip))
-        eval_reward += step_reward
-        if len(eval_env.completed_tasks) > prev_completed:
-            for task in eval_env.completed_tasks[prev_completed:]:
-                if task.deadline is None:
-                    continue
-                if eval_env.current_time <= task.deadline:
-                    completed_on_time += 1
-                else:
-                    completed_late += 1
-        if done:
-            state = eval_env.reset()
-
-    return {
-        "reward": eval_reward,
-        "assignments": eval_assignments,
-        "late_at_assignment": late_at_assignment,
-        "assigned_total": assigned_total,
-        "completed_on_time": completed_on_time,
-        "completed_late": completed_late,
-        "pending": len(eval_env.pending_tasks),
-        "completed": len(eval_env.completed_tasks),
-        "sim_hours": eval_env.current_time / 3600.0,
+    initial_state = {
+        "edges": [
+            (edge.clutter_level, edge.has_patient_bed) for edge in eval_env.graph_state.edges
+        ],
+        "robot_starts": [sim.current_node_index for sim in eval_env.robot_simulators],
+        "stock": [node.sku_inventory for node in eval_env.graph_state.nodes],
     }
+    initial_digest = hashlib.sha256(json.dumps(initial_state, sort_keys=True).encode()).hexdigest()
+    metrics = EvaluationMetrics(eval_env, output_dir)
+    eval_reward = 0.0
+    late_at_assignment = 0
+    try:
+        for _ in range(eval_steps):
+            if use_baseline:
+                eval_env.pending_tasks.sort(key=lambda task: (task.arrival_time, task.task_id))
+            else:
+                if eval_env.pending_tasks:
+                    eval_env.pending_tasks = policy.score_and_rank_tasks(
+                        eval_env.pending_tasks,
+                        state,
+                        eval_env.current_time,
+                        temperature=0.0,
+                    )
+                score_and_resort_robot_queues(eval_env, policy, state)
+            for robot in eval_env.robots:
+                robot.enforce_capacity_limits()
+                robot.promote_from_overflow()
+            assignments_this_step = 0
+            while eval_env.pending_tasks and assignments_this_step < max_assignments_per_step:
+                task = eval_env.pending_tasks[0]
+                robot_mask = eval_env.get_robot_availability_mask(task)
+                if not robot_mask.any():
+                    break
+                action = (
+                    select_nearest_robot(task, eval_env.robots, eval_env.graph_state, robot_mask)
+                    if use_baseline
+                    else policy.select_action_greedy(eval_env._get_state_dict(), robot_mask)[0]
+                )
+                if not eval_env.assign_task_to_robot(action, task):
+                    break
+                metrics.record_assignment(task)
+                assignments_this_step += 1
+                if task.get_time_to_deadline(eval_env.current_time) < 0:
+                    late_at_assignment += 1
+            before = eval_env.current_time
+            state, step_reward, done, _ = eval_env.step(dt=timesteps_per_decision)
+            metrics.record_step(eval_env, eval_env.current_time - before)
+            if on_step is not None:
+                on_step(eval_env, metrics)
+            if reward_clip is not None and reward_clip > 0:
+                step_reward = float(np.clip(step_reward, -reward_clip, reward_clip))
+            eval_reward += step_reward
+            if done:
+                break
+        return {
+            **metrics.summary(eval_env),
+            "reward": eval_reward,
+            "late_at_assignment": late_at_assignment,
+            "initial_state_sha256": initial_digest,
+        }
+    finally:
+        metrics.close()
+
+
+EVAL_METRICS = (
+    "reward",
+    "completed",
+    "completed_on_time",
+    "completed_late",
+    "pending",
+    "latency_mean_min",
+    "latency_p90_min",
+    "stockout_sku_hours",
+    "rescues",
+    "throughput_per_hour",
+    "on_time_rate",
+    "completion_rate",
+    "total_unfinished",
+    "queued_tasks",
+    "overdue_unfinished",
+)
+
+
+def log_eval_comparison(rows, iteration, csv_path: Path, logger) -> None:
+    """Append per-seed policy/baseline rows to csv_path and log each metric's mean paired delta."""
+    new_file = not csv_path.exists()
+    with open(csv_path, "a", newline="") as fh:
+        writer = csv.writer(fh)
+        if new_file:
+            writer.writerow(["iteration", "seed", "mode", *EVAL_METRICS])
+        for seed, policy_m, baseline_m in rows:
+            writer.writerow([iteration, seed, "policy", *(policy_m[m] for m in EVAL_METRICS)])
+            writer.writerow([iteration, seed, "baseline", *(baseline_m[m] for m in EVAL_METRICS)])
+
+    logger.info(f"  Eval vs non-learned baseline (paired, n={len(rows)} seeds):")
+    for m in EVAL_METRICS:
+        policy_v = np.array([p[m] for _, p, _ in rows], dtype=float)
+        baseline_v = np.array([b[m] for _, _, b in rows], dtype=float)
+        delta = policy_v - baseline_v
+        if np.isnan(delta).all():
+            continue
+        logger.info(
+            f"    {m:<20} policy={np.nanmean(policy_v):9.2f} baseline={np.nanmean(baseline_v):9.2f} "
+            f"delta={np.nanmean(delta):+9.2f} sd={np.nanstd(delta):.2f}"
+        )
+
+
+def score_and_resort_robot_queues(env, ppo, state=None) -> None:
+    """Re-sort queued tasks by the learned scorer; ppo=None keeps arrival order."""
+    if ppo is None:
+        for robot in env.robots:
+            robot.resort_queue()
+            robot.resort_overflow()
+        return
+
+    if state is None:
+        state = env._get_state_dict()
+
+    state_tensor = ppo._state_dict_to_tensor(state)
+    with torch.no_grad():
+        graph_emb, fleet_emb = ppo.policy.encode_context(state_tensor)
+
+    for robot in env.robots:
+        all_tasks = robot.task_queue[1:] + robot.overflow_queue
+        if all_tasks:
+            task_features = np.stack([t.get_features(env.current_time) for t in all_tasks])
+            task_features_tensor = torch.tensor(task_features, dtype=torch.float32).to(ppo.device)
+            with torch.no_grad():
+                scores = (
+                    ppo.policy.score_tasks(task_features_tensor, graph_emb, fleet_emb).cpu().numpy()
+                )
+            for task, score in zip(all_tasks, scores):
+                task.learned_score = float(score)
+        robot.resort_queue()
+        robot.resort_overflow()

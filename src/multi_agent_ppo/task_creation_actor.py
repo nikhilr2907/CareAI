@@ -252,7 +252,7 @@ def build_state_summary(
 
     robot_idle = sum(1 for r in robots if len(r.task_queue) == 0) / num_robots
 
-    hour_frac = (current_time % 3600.0) / 3600.0
+    day_frac = (current_time % 86400.0) / 86400.0
 
     if pending_tasks:
         avg_age = float(np.mean([current_time - t.arrival_time for t in pending_tasks]))
@@ -282,7 +282,7 @@ def build_state_summary(
         [
             queue_fill,
             robot_idle,
-            hour_frac,
+            day_frac,
             avg_age_norm,
             frac_urgent,
             mean_stock,

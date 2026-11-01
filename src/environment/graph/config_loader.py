@@ -23,21 +23,35 @@ def load_config_from_file(config_path: str) -> Tuple[List[GraphNode], List[Tuple
 
     if "3.0" in version and "item_database" in raw_data and "shelves" in raw_data:
         logger.info(f"Detected v3 config format (version: {version})")
-        return _load_v3_config(raw_data)
-
-    if "consumables" in version or "item_database" in raw_data:
+        nodes, edges, meta = _load_v3_config(raw_data)
+    elif "consumables" in version or "item_database" in raw_data:
         logger.info(f"Detected mock config format (version: {version})")
         nodes, edges = _load_mock_config(config_path)
-        return nodes, edges, {}
-
-    if "item_database" in raw_data or "extended" in version:
+        meta = {}
+    elif "item_database" in raw_data or "extended" in version:
         logger.info(f"Detected extended config format (version: {version})")
         nodes, edges = _load_extended_config(config_path)
-        return nodes, edges, {}
+        meta = {}
+    else:
+        logger.info("Detected legacy simple config format")
+        nodes, edges = _load_simple_config(config_path)
+        meta = {}
 
-    logger.info("Detected legacy simple config format")
-    nodes, edges = _load_simple_config(config_path)
-    return nodes, edges, {}
+    metadata = raw_data.get("metadata", {})
+    if "robot_initial_nodes" in metadata:
+        initial_nodes = metadata["robot_initial_nodes"]
+        if not isinstance(initial_nodes, list) or not initial_nodes:
+            raise ValueError(
+                "metadata.robot_initial_nodes must be a non-empty list of integer node indices"
+            )
+        for index in initial_nodes:
+            if type(index) is not int or not 0 <= index < len(nodes):
+                raise ValueError(
+                    f"metadata.robot_initial_nodes contains invalid node index {index!r}; "
+                    f"expected an integer in [0, {len(nodes)})"
+                )
+        meta["robot_initial_nodes"] = initial_nodes.copy()
+    return nodes, edges, meta
 
 
 def _normalize_category(name: str) -> str:
