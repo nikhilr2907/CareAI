@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 
+from .gapo_gnn_encoders import FeatureNormalizer
 from .gapo_policy import GAPOPolicyNetwork
 from .task_creation_actor import TaskCreationActor
 
@@ -517,10 +518,29 @@ class GAPOPPO:
             self.logger.info(f"  Creation actor loss: {creation_loss.item():.4f}")
         self.last_loss_info["creation_loss"] = creation_loss.item()
 
+        # Refresh input stats after optimising so rollout (policy_old) and next update see identical normalisation.
+        self._update_input_stats(state_dict_tensors, old_actions, robot_mask_tensors)
         self.policy_old.load_state_dict(self.policy.state_dict())
         self.policy_old.eval()
 
         self.policy.reset_episode_tracking()
+
+    def _update_input_stats(
+        self,
+        state_dict_tensors: List[Dict[str, torch.Tensor]],
+        actions: torch.Tensor,
+        robot_mask_tensors: List[torch.Tensor | None],
+    ) -> None:
+        """Run one no-grad forward pass with every FeatureNormalizer collecting running stats."""
+        normalizers = [m for m in self.policy.modules() if isinstance(m, FeatureNormalizer)]
+        for norm in normalizers:
+            norm.collecting = True
+        try:
+            with torch.no_grad():
+                self.policy.evaluate_actions(state_dict_tensors, actions, robot_mask_tensors)
+        finally:
+            for norm in normalizers:
+                norm.collecting = False
 
     def _bootstrap_values(
         self,

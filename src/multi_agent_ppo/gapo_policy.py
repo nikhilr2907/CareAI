@@ -8,7 +8,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .debiasing import ComprehensiveDebiasing
 from .gapo_attention import GAPOAttentionModule
-from .gapo_gnn_encoders import GraphEncoder, RobotFleetEncoder, TaskEncoder
+from .gapo_gnn_encoders import FeatureNormalizer, GraphEncoder, RobotFleetEncoder, TaskEncoder
 
 
 class GAPOPolicyNetwork(nn.Module):
@@ -78,8 +78,8 @@ class GAPOPolicyNetwork(nn.Module):
             nn.Linear(hidden_dim // 2, 1),
         )
 
-        self.task_input_norm = nn.LayerNorm(task_feat_dim)
-        self.queue_input_norm = nn.LayerNorm(queue_feat_dim)
+        self.task_input_norm = FeatureNormalizer(task_feat_dim)
+        self.queue_input_norm = FeatureNormalizer(queue_feat_dim)
 
         self.attention_module = GAPOAttentionModule(hidden_dim, num_attention_heads, hidden_dim * 2)
 

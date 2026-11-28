@@ -6,6 +6,45 @@ import torch.nn.functional as F
 from torch_geometric.nn import GATConv, SAGEConv
 
 
+class FeatureNormalizer(nn.Module):
+    """Per-feature standardiser over symlog inputs; stats change only while `collecting`, so PPO ratios stay exact."""
+
+    mean: torch.Tensor
+    var: torch.Tensor
+    count: torch.Tensor
+
+    def __init__(self, num_features: int, clip: float = 10.0, eps: float = 1e-4):
+        super().__init__()
+        self.clip = clip
+        self.eps = eps
+        self.collecting = False
+        self.register_buffer("mean", torch.zeros(num_features))
+        self.register_buffer("var", torch.ones(num_features))
+        self.register_buffer("count", torch.zeros(()))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Symlog compresses mixed physical scales (seconds, metres, ratios) before standardising.
+        x = torch.sign(x) * torch.log1p(x.abs())
+        if self.collecting:
+            self._update(x.detach().reshape(-1, x.shape[-1]))
+        return ((x - self.mean) / torch.sqrt(self.var + self.eps)).clamp(-self.clip, self.clip)
+
+    @torch.no_grad()
+    def _update(self, batch: torch.Tensor) -> None:
+        """Merge a batch into the running mean/variance (parallel Welford)."""
+        n = batch.shape[0]
+        total = self.count + n
+        delta = batch.mean(0) - self.mean
+        new_var = (
+            self.var * self.count
+            + batch.var(0, unbiased=False) * n
+            + delta.pow(2) * self.count * n / total
+        ) / total
+        self.mean.add_(delta * n / total)
+        self.var.copy_(new_var)
+        self.count.copy_(total)
+
+
 class GraphEncoder(nn.Module):
     def __init__(
         self,
@@ -30,8 +69,8 @@ class GraphEncoder(nn.Module):
         self.shift_embedding_dim = shift_embedding_dim
         self.day_type_embedding_dim = day_type_embedding_dim
 
-        self.node_input_norm = nn.LayerNorm(node_continuous_dim)
-        self.edge_input_norm = nn.LayerNorm(edge_feat_dim)
+        self.node_input_norm = FeatureNormalizer(node_continuous_dim)
+        self.edge_input_norm = FeatureNormalizer(edge_feat_dim)
 
         self.node_type_embedding = nn.Embedding(num_node_types, node_type_embedding_dim)
         self.department_embedding = nn.Embedding(
@@ -187,7 +226,7 @@ class RobotFleetEncoder(nn.Module):
 
         self.hidden_dim = hidden_dim
 
-        self.robot_input_norm = nn.LayerNorm(robot_feat_dim)
+        self.robot_input_norm = FeatureNormalizer(robot_feat_dim)
 
         # SAGEConv supports the variable number of robots across episodes
         self.sage1 = SAGEConv(in_channels=robot_feat_dim, out_channels=hidden_dim, aggr="mean")
