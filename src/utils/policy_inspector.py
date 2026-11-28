@@ -1,15 +1,13 @@
 from typing import Dict
 
 import numpy as np
-import torch
 
 
 class PolicyInspector:
-    """Analyze trained policy weights, attention patterns, and decision-making."""
+    """Summarise policy weight statistics and flag stalled learning."""
 
-    def __init__(self, policy, device="cpu"):
+    def __init__(self, policy):
         self.policy = policy
-        self.device = device
 
     def get_weight_stats(self) -> Dict:
         stats = {}
@@ -26,55 +24,6 @@ class PolicyInspector:
                     "dead_ratio": float(np.mean(w == 0)),  # Frozen/dead weights
                 }
         return stats
-
-    def get_attention_weights(self, state_dict) -> Dict:
-        state_tensor = self.policy._state_dict_to_tensor(state_dict)
-
-        self.policy.eval()
-        with torch.no_grad():
-            context = self.policy.encode_context(state_tensor)
-            graph_emb, fleet_emb = context.graph_embedding, context.fleet_embedding
-
-            attn_dict = {}
-            if hasattr(self.policy, "attention_layers"):
-                for i, attn_layer in enumerate(self.policy.attention_layers):
-                    if hasattr(attn_layer, "attn_weights"):
-                        attn_dict[f"attention_{i}"] = attn_layer.attn_weights.cpu().numpy()
-
-            return {
-                "graph_embedding_norm": float(torch.norm(graph_emb).item()),
-                "fleet_embedding_norm": float(torch.norm(fleet_emb).item()),
-                "graph_embedding_mean": float(torch.mean(graph_emb).item()),
-                "attention_weights": attn_dict,
-            }
-
-    def get_action_distribution(self, state_dict, num_robots: int) -> Dict:
-        state_tensor = self.policy._state_dict_to_tensor(state_dict)
-        robot_mask = np.ones(num_robots, dtype=bool)
-        mask_tensor = torch.tensor(robot_mask, dtype=torch.bool).to(self.policy.device)
-
-        self.policy.eval()
-        with torch.no_grad():
-            evaluation = self.policy.evaluate_actions(
-                [state_tensor],
-                torch.arange(num_robots, dtype=torch.long).to(self.policy.device),
-                [mask_tensor],
-            )
-            action_dist, value = evaluation.log_probs, evaluation.values
-
-            if hasattr(action_dist, "probs"):
-                probs = action_dist.probs[0].cpu().numpy()
-            else:
-                # Fallback if distribution is categorical
-                probs = torch.softmax(action_dist, dim=-1)[0].cpu().numpy()
-
-            return {
-                "action_probabilities": {f"robot_{i}": float(p) for i, p in enumerate(probs)},
-                "predicted_value": float(value[0].item()),
-                "entropy": float(-np.sum(probs * np.log(probs + 1e-8))),
-                "max_prob_robot": int(np.argmax(probs)),
-                "probability_distribution": "uniform" if np.std(probs) < 0.05 else "focused",
-            }
 
     def log_learning_state(self, logger, loss_info: Dict, iteration: int):
         weight_stats = self.get_weight_stats()

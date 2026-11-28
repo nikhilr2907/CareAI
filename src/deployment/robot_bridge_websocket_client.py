@@ -300,12 +300,5 @@ class RobotBridgeWebSocketClient:
         """Get last received robot telemetry."""
         return self.robot_telemetry
 
-    def get_location_inventory(self, location_id: str) -> Optional[LocationInventoryData]:
-        return self.location_inventories.get(location_id)
-
     def get_all_inventories(self) -> Dict[str, LocationInventoryData]:
         return self.location_inventories.copy()
-
-    def get_system_state(self) -> SystemState:
-        """Get last received system state snapshot."""
-        return self.system_state

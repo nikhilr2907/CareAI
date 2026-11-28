@@ -377,7 +377,7 @@ def main():
         f"trainable={trainable_params:,}"
     )
 
-    policy_inspector = PolicyInspector(ppo.policy, device=device)
+    policy_inspector = PolicyInspector(ppo.policy)
 
     memory = Memory()
     task_to_memory_idx: dict = {}  # task_id -> memory index at assignment; routes completion bonuses to causal slot

@@ -236,7 +236,7 @@ async def main():
         ppo.load(checkpoint, edge_cost_manager=getattr(env, "edge_cost_manager", None))
         logger.info(f"Loaded checkpoint: {args.checkpoint}")
 
-    policy_inspector = PolicyInspector(ppo.policy, device=device)
+    policy_inspector = PolicyInspector(ppo.policy)
 
     memory = Memory()
     task_to_memory_idx: dict = {}

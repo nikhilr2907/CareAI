@@ -20,11 +20,6 @@ class FleetEventLogger:
         self.logger.addHandler(fh)
 
         self.charge_interrupts = 0
-        self.charge_dispatches_idle = 0
-        self.robot_offline_events = 0
-        self.emergency_tasks = 0
-        self.requeued_tasks = 0
-        self.charge_stalls = 0
 
     def log_charge_interrupt(
         self,
@@ -55,7 +50,6 @@ class FleetEventLogger:
         hub_node: Optional[int],
     ):
         """Robot was idle with no tasks and dispatched to charge."""
-        self.charge_dispatches_idle += 1
         self.logger.info(
             f"CHARGE_DISPATCH_IDLE robot={robot_id} sim_time={sim_time:.1f}s "
             f"battery={battery_level:.3f} current_node={current_node} hub_node={hub_node}"
@@ -70,7 +64,6 @@ class FleetEventLogger:
         at_hub: bool,
     ):
         """Robot was routing to charge but had lost its path; recovering by docking or re-sending."""
-        self.charge_stalls += 1
         self.logger.info(
             f"CHARGE_STALLED robot={robot_id} sim_time={sim_time:.1f}s "
             f"battery={battery_level:.3f} current_node={current_node} at_hub={at_hub}"
@@ -117,9 +110,6 @@ class FleetEventLogger:
         emergency_task_ids: List[int],
     ):
         """Robot manually shut down; tasks either requeued or escalated."""
-        self.robot_offline_events += 1
-        self.emergency_tasks += len(emergency_task_ids)
-        self.requeued_tasks += len(requeued_task_ids)
         self.logger.info(
             f"ROBOT_OFFLINE robot={robot_id} sim_time={sim_time:.1f}s "
             f"battery={battery_level:.3f} current_node={current_node} "
@@ -140,15 +130,4 @@ class FleetEventLogger:
             f"ROBOT_STATIONARY robot={robot_id} sim_time={sim_time:.1f}s "
             f"battery={battery_level:.3f} duration={duration_s:.1f}s "
             f"current_node={current_node} stoppage_reason={stoppage_reason}"
-        )
-
-    def log_summary(self):
-        self.logger.info(
-            f"=== FLEET SUMMARY === "
-            f"charge_interrupts={self.charge_interrupts} "
-            f"idle_dispatches={self.charge_dispatches_idle} "
-            f"offline_events={self.robot_offline_events} "
-            f"emergency_tasks={self.emergency_tasks} "
-            f"requeued_tasks={self.requeued_tasks} "
-            f"charge_stalls={self.charge_stalls}"
         )

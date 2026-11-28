@@ -633,16 +633,3 @@ class RealtimeAnalyticsCollector:
         )
         plt.savefig(output_dir / filename, dpi=150, bbox_inches="tight")
         plt.close()
-
-    def get_snapshot(self) -> dict:
-        """Return current metrics for dashboard/logging."""
-        task_count = len(self.task_logger.cost_data) if self.task_logger else 0
-        return {
-            "iteration": self.current_iteration,
-            "metrics": self.metrics,
-            "event_counts": {
-                "tasks": task_count,
-                "robot_samples": self._robot_sample_count(),
-                "sku_snapshots": len(self.sku_logger.latest_snapshots) if self.sku_logger else 0,
-            },
-        }

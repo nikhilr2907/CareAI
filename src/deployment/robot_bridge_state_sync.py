@@ -57,6 +57,3 @@ class RobotBridgeTaskDispatcher:
         except Exception as e:
             logger.error(f"Error submitting task: {e}")
             return False
-
-    async def cancel_task(self, task_id: int) -> bool:
-        return await self.client.send_task_cancel(task_id)

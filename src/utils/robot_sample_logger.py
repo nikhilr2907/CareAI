@@ -1,6 +1,6 @@
 import logging
 from pathlib import Path
-from typing import Iterable, NotRequired, Optional, TypedDict
+from typing import NotRequired, Optional, TypedDict
 
 
 class RobotSample(TypedDict):
@@ -185,14 +185,3 @@ class RobotSampleLogger:
         sample["step"] = step
         self.logger.info(self.format_sample(sample))
         return sample
-
-    def log_samples(
-        self,
-        robots: Iterable,
-        sim_time: float,
-        iteration: int | None = None,
-        step: int | None = None,
-    ):
-        """Log one sample line per robot."""
-        for robot in robots:
-            self.log_sample(robot, sim_time, iteration=iteration, step=step)
