@@ -1249,7 +1249,8 @@ class GAPOTaskAssignmentEnv:
                 float(telemetry.is_available),
                 float(has_path),
                 float(len(remaining_path)),
-                float(has_path and telemetry.velocity_ms < 0.05),
+                # is_moving comes from the drive state, so simulated speed dropouts cannot flip it.
+                float(has_path and not telemetry.is_moving),
                 telemetry.position_confidence,
             ]
             node_ids[i] = [
