@@ -383,7 +383,7 @@ class NodeEmbeddingGather(nn.Module):
 
 
 class UnknownSlotEmbedding(nn.Module):
-    """Embeds category ids, routing missing or out-of-range ids to one extra unknown slot."""
+    """Embeds category ids, routing MISSING_ID to one extra unknown slot and rejecting bad ids."""
 
     def __init__(self, num_known: int, embedding_dim: int) -> None:
         super().__init__()
@@ -391,9 +391,13 @@ class UnknownSlotEmbedding(nn.Module):
         self.embedding = nn.Embedding(num_known + 1, embedding_dim)
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
-        """Return embeddings with the last slot standing for any id outside [0, num_known)."""
-        known = (ids >= 0) & (ids < self.num_known)
-        return self.embedding(torch.where(known, ids, torch.full_like(ids, self.num_known)))
+        """Return embeddings with the last slot standing for MISSING_ID."""
+        missing = ids == MISSING_ID
+        invalid = ~missing & ((ids < 0) | (ids >= self.num_known))
+        if bool(invalid.any()):
+            bad = sorted(set(ids[invalid].tolist()))
+            raise ValueError(f"Category ids {bad} are outside [0, {self.num_known})")
+        return self.embedding(torch.where(missing, torch.full_like(ids, self.num_known), ids))
 
 
 class RobotFleetEncoder(nn.Module):
