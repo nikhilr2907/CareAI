@@ -1,5 +1,5 @@
 import logging
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -162,12 +162,9 @@ class GAPOPPO:
         # policy_old is used exclusively for rollout inference — eval mode disables any remaining dropout (e.g. critic head).
         self.policy_old.eval()
 
-        # torch.compile: dynamic=True avoids recompiling for variable node/edge/robot counts; reduce-overhead speeds up policy_old inference.
-        if torch.cuda.is_available():
-            self.policy_old = cast(
-                GAPOPolicyNetwork,
-                torch.compile(self.policy_old, mode="reduce-overhead", dynamic=True),
-            )
+        # policy_old stays uncompiled: callers use its methods, which bypass a compiled forward.
+        if self.device.type == "cuda":
+            # dynamic=True avoids recompiling for variable node, edge and robot counts.
             setattr(
                 self.policy,
                 "_forward_batched",
