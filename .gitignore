@@ -21,6 +21,8 @@ utilities/**
 
 # Keep the project README and the published docs site tracked despite the *.md rule above
 !README.md
+!AGENTS.md
+!CLAUDE.md
 !docs/**/*.md
 !mkdocs.yml
 !.readthedocs.yaml
