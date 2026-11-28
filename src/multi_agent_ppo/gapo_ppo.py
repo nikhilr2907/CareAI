@@ -395,9 +395,6 @@ class GAPOPPO:
 
     def update(self, memory: Memory, next_state_dict: Dict[str, np.ndarray] | None = None):
         """Update the policy using PPO with GAE advantages."""
-        # Ensure policy is in train mode for gradient updates; policy_old stays in eval.
-        self.policy.train()
-
         old_actions = torch.tensor(memory.actions, dtype=torch.long).to(self.device)
         old_logprobs = torch.tensor(memory.logprobs, dtype=torch.float32).to(self.device)
         rewards_tensor = torch.tensor(memory.rewards, dtype=torch.float32).to(self.device)
@@ -411,6 +408,8 @@ class GAPOPPO:
             else:
                 robot_mask_tensors.append(None)
 
+        # Eval mode keeps critic dropout out of the values that set advantages and returns.
+        self.policy.eval()
         with torch.no_grad():
             values = self.policy.evaluate_actions(
                 state_dict_tensors, old_actions, robot_mask_tensors
@@ -418,6 +417,7 @@ class GAPOPPO:
             next_values, chain_mask = self._bootstrap_values(
                 memory, values, next_state_dict, robot_mask_tensors
             )
+        self.policy.train()
 
         # GAE advantages on raw reward scale; critic trains on raw returns, actor sees normalized advantages.
         raw_advantages = self._compute_gae(
