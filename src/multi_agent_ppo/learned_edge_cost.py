@@ -1,5 +1,6 @@
 import random
-from typing import List, Optional, Tuple
+from collections import deque
+from typing import Optional, Tuple
 
 import numpy as np
 import torch
@@ -48,8 +49,10 @@ class LearnedEdgeCostModel(nn.Module):
         # Mean head bias set to -3.0 so softplus(-3)≈0.049 → delay_factor starts near 1.05 (default softplus(0)=0.693 would start near 1.69).
         mean_output = self.mean_head[-1]
         variance_output = self.log_var_head[-1]
-        assert isinstance(mean_output, nn.Linear) and isinstance(variance_output, nn.Linear)
-        assert mean_output.bias is not None and variance_output.bias is not None
+        if not isinstance(mean_output, nn.Linear) or not isinstance(variance_output, nn.Linear):
+            raise TypeError("The mean and variance heads must end in a Linear layer")
+        if mean_output.bias is None or variance_output.bias is None:
+            raise TypeError("The mean and variance output layers need a bias")
         nn.init.constant_(mean_output.bias, -3.0)
         nn.init.constant_(variance_output.bias, -2.0)
 
@@ -118,6 +121,10 @@ class HeuristicEdgeCostModel:
         return np.where(features_np[:, 9] > 0.5, base_time, corridor_cost)
 
 
+# Number of recent training losses averaged for monitoring.
+RECENT_LOSS_WINDOW = 100
+
+
 class EdgeCostTrainer:
     """Supervised trainer for LearnedEdgeCostModel using a replay buffer and Gaussian NLL loss to jointly learn mean and variance."""
 
@@ -130,14 +137,14 @@ class EdgeCostTrainer:
     ):
         self.model = model
         self.optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-        self.max_buffer_size = max_buffer_size
         self.min_train_samples = min_train_samples
 
-        self.buffer: List[Tuple[np.ndarray, float]] = []
+        # Bounded deques drop the oldest entry in constant time, unlike list.pop(0).
+        self.buffer: deque[Tuple[np.ndarray, float]] = deque(maxlen=max_buffer_size)
 
         self.total_records_added = 0
         self.total_train_steps = 0
-        self.recent_losses: List[float] = []
+        self.recent_losses: deque[float] = deque(maxlen=RECENT_LOSS_WINDOW)
 
     def add_records_batch(self, records: list) -> int:
         """Add completed traversal records to the replay buffer. Returns count added."""
@@ -148,8 +155,6 @@ class EdgeCostTrainer:
             self.buffer.append((record.to_feature_vector(), record.delay_factor))
             self.total_records_added += 1
             count += 1
-            if len(self.buffer) > self.max_buffer_size:
-                self.buffer.pop(0)
         return count
 
     def train_epoch(self, batch_size: int = 64, num_steps: int = 10) -> Optional[float]:
@@ -175,8 +180,6 @@ class EdgeCostTrainer:
             self.total_train_steps += 1
             loss_val = loss.item()
             self.recent_losses.append(loss_val)
-            if len(self.recent_losses) > 100:
-                self.recent_losses.pop(0)
             losses.append(loss_val)
 
         return float(np.mean(losses))
@@ -254,10 +257,10 @@ class EdgeCostManager:
             "feature_dim": EDGE_COST_FEATURE_DIM,
             "model_state_dict": self.model.state_dict(),
             "optimizer_state_dict": self.trainer.optimizer.state_dict(),
-            "trainer_buffer": self.trainer.buffer,
+            "trainer_buffer": list(self.trainer.buffer),
             "trainer_total_records_added": self.trainer.total_records_added,
             "trainer_total_train_steps": self.trainer.total_train_steps,
-            "trainer_recent_losses": self.trainer.recent_losses,
+            "trainer_recent_losses": list(self.trainer.recent_losses),
             "records_since_last_train": self._records_since_last_train,
             "using_learned_model": self.using_learned_model,
             "risk_sensitivity": self.risk_sensitivity,
@@ -274,10 +277,12 @@ class EdgeCostManager:
         self.model.load_state_dict(state["model_state_dict"])
         if "optimizer_state_dict" in state:
             self.trainer.optimizer.load_state_dict(state["optimizer_state_dict"])
-        self.trainer.buffer = state.get("trainer_buffer", [])
+        self.trainer.buffer.clear()
+        self.trainer.buffer.extend(state.get("trainer_buffer", []))
         self.trainer.total_records_added = state.get("trainer_total_records_added", 0)
         self.trainer.total_train_steps = state.get("trainer_total_train_steps", 0)
-        self.trainer.recent_losses = state.get("trainer_recent_losses", [])
+        self.trainer.recent_losses.clear()
+        self.trainer.recent_losses.extend(state.get("trainer_recent_losses", []))
         self._records_since_last_train = state.get("records_since_last_train", 0)
         self.using_learned_model = state.get("using_learned_model", False)
         self.risk_sensitivity = state.get("risk_sensitivity", self.risk_sensitivity)
