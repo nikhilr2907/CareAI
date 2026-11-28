@@ -51,8 +51,7 @@ htmlcov/
 # Local test scratch (not shared)
 tests/
 
-# Local setup guide
-/docs/getting-started.md
+# Local development notes
 /docs/development.md
 
 # Hospital and site configs (local only, not shared)
