@@ -40,6 +40,24 @@ from src.utils.training_utils import (
 
 # Embedding table size used when a config lists no departments.
 DEFAULT_NUM_DEPARTMENTS = 10
+# Default actor and critic learning rates relative to --lr.
+ACTOR_LR_SCALE = 1.2
+CRITIC_LR_SCALE = 0.5
+# Smoothing weight of the running reward.
+RUNNING_REWARD_ALPHA = 0.05
+# Adaptive curriculum averages this many recent iteration rewards.
+ADAPTIVE_REWARD_WINDOW = 20
+# Random curriculum waits this long on a config, then switches with this probability.
+RANDOM_SWITCH_MIN_ITERATIONS = 100
+RANDOM_SWITCH_PROBABILITY = 0.1
+# Iterations between metric and analytics snapshots.
+SNAPSHOT_INTERVAL = 50
+# Bounds outside which the PPO health warnings fire.
+CLIP_FRACTION_LOW = 0.01
+CLIP_FRACTION_HIGH = 0.5
+GRAD_NORM_LOW = 1e-3
+GRAD_NORM_HIGH = 10.0
+ENTROPY_LOSS_NEAR_ZERO = -0.001
 
 
 @dataclass(frozen=True)
@@ -146,8 +164,8 @@ def main():
     num_attention_heads = 4
 
     lr = args.lr
-    actor_lr = args.actor_lr if args.actor_lr is not None else lr * 1.2
-    critic_lr = args.critic_lr if args.critic_lr is not None else lr * 0.5
+    actor_lr = args.actor_lr if args.actor_lr is not None else lr * ACTOR_LR_SCALE
+    critic_lr = args.critic_lr if args.critic_lr is not None else lr * CRITIC_LR_SCALE
     gamma = 0.99  # Discounts future rewards: bounds critic targets, differentiates fast vs slow completions.
     K_epochs = 4
     eps_clip = 0.2
@@ -710,7 +728,9 @@ def main():
         cpu_util = (cpu_time_delta / iteration_time * 100.0) if iteration_time > 0 else 0.0
         iteration_rewards.append(iteration_reward)
         config_rewards.append(iteration_reward)
-        running_reward = 0.05 * iteration_reward + (1 - 0.05) * running_reward
+        running_reward = (
+            RUNNING_REWARD_ALPHA * iteration_reward + (1 - RUNNING_REWARD_ALPHA) * running_reward
+        )
         _, _, unfinished = unfinished_tasks(env)
         current_losses = ppo.get_last_loss_info() if buffer_size >= 2 else {}
         edge_stats = env.edge_cost_manager.get_stats()
@@ -753,13 +773,16 @@ def main():
                     should_switch_config = True
 
             elif curriculum_schedule == "adaptive":
-                if len(config_rewards) >= 20:
-                    recent_avg = np.mean(config_rewards[-20:])
+                if len(config_rewards) >= ADAPTIVE_REWARD_WINDOW:
+                    recent_avg = np.mean(config_rewards[-ADAPTIVE_REWARD_WINDOW:])
                     if recent_avg >= performance_threshold:
                         should_switch_config = True
 
             elif curriculum_schedule == "random":
-                if iterations_on_current_config >= 100 and np.random.random() < 0.1:
+                if (
+                    iterations_on_current_config >= RANDOM_SWITCH_MIN_ITERATIONS
+                    and np.random.random() < RANDOM_SWITCH_PROBABILITY
+                ):
                     should_switch_config = True
 
         if should_switch_config:
@@ -768,7 +791,9 @@ def main():
             logger.info(
                 f"CURRICULUM ADVANCE: Moving to config {current_config_idx + 1}/{len(curriculum_configs)}"
             )
-            logger.info(f"  Previous config avg reward: {np.mean(config_rewards[-20:]):.2f}")
+            logger.info(
+                f"  Previous config avg reward: {np.mean(config_rewards[-ADAPTIVE_REWARD_WINDOW:]):.2f}"
+            )
             logger.info(f"{'=' * 80}\n")
 
             env, current_config_desc = create_env_with_config(current_config_idx)
@@ -887,29 +912,29 @@ def main():
 
                 if clip_fraction_history:
                     clip_mean = float(np.mean(clip_fraction_history))
-                    if clip_mean < 0.01:
+                    if clip_mean < CLIP_FRACTION_LOW:
                         logger.warning(
                             f"  Warning: clip_fraction mean very low ({clip_mean:.3f}) - policy update may be too small."
                         )
-                    elif clip_mean > 0.5:
+                    elif clip_mean > CLIP_FRACTION_HIGH:
                         logger.warning(
                             f"  Warning: clip_fraction mean high ({clip_mean:.3f}) - policy updates may be too large."
                         )
 
                 if grad_norm_history:
                     grad_mean = float(np.mean(grad_norm_history))
-                    if grad_mean < 1e-3:
+                    if grad_mean < GRAD_NORM_LOW:
                         logger.warning(
                             f"  Warning: grad_norm mean very low ({grad_mean:.6f}) - possible vanishing gradients."
                         )
-                    elif grad_mean > 10.0:
+                    elif grad_mean > GRAD_NORM_HIGH:
                         logger.warning(
                             f"  Warning: grad_norm mean high ({grad_mean:.3f}) - possible exploding gradients."
                         )
 
                 if entropy_history:
                     ent_mean = float(np.mean(entropy_history))
-                    if ent_mean > -0.001:
+                    if ent_mean > ENTROPY_LOSS_NEAR_ZERO:
                         logger.warning(
                             f"  Warning: entropy loss near zero ({ent_mean:.4f}) - policy may be over-confident."
                         )
@@ -925,27 +950,28 @@ def main():
                     f"nll_loss={ec['avg_recent_loss']:.4f}"
                 )
                 if not ec["using_learned_model"] and ec["buffer_size"] > 0:
-                    pct = 100.0 * ec["buffer_size"] / max(1, ec.get("min_train_samples", 100))
-                    logger.info(f"  EdgeCost warmup: {ec['buffer_size']}/100 records ({pct:.0f}%)")
+                    needed = ec["min_train_samples"]
+                    pct = 100.0 * ec["buffer_size"] / needed
+                    logger.info(
+                        f"  EdgeCost warmup: {ec['buffer_size']}/{needed} records ({pct:.0f}%)"
+                    )
 
             if iteration % (log_interval * 10) == 0:
                 log_gpu_memory(logger)
 
             task_logger.log_iteration_summary(iteration)
 
-            if iteration % 50 == 0:
-                analytics.increment_iteration()
-
-            if iteration % 50 == 0:
-                snapshot_dir = output_dir / f"metrics_snapshot_iter{iteration}"
-                task_logger.plot_metrics(snapshot_dir)
-                logger.info(f"Metrics snapshot saved to iter {iteration}")
-
-                analytics.plot_snapshot(final=False)
-                analytics.save_metrics_json()
-                logger.info(f"Analytics snapshot saved to iter {iteration}")
-
             logger.info("-" * 80)
+
+        if iteration % SNAPSHOT_INTERVAL == 0:
+            analytics.increment_iteration()
+            snapshot_dir = output_dir / f"metrics_snapshot_iter{iteration}"
+            task_logger.plot_metrics(snapshot_dir)
+            logger.info(f"Metrics snapshot saved to iter {iteration}")
+
+            analytics.plot_snapshot(final=False)
+            analytics.save_metrics_json()
+            logger.info(f"Analytics snapshot saved to iter {iteration}")
 
         if args.eval_interval > 0 and iteration % args.eval_interval == 0:
             # Building eval environments draws from the global generators, so they are restored after.

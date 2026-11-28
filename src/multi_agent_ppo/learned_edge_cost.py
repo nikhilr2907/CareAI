@@ -199,6 +199,7 @@ class EdgeCostTrainer:
     def get_stats(self) -> dict:
         return {
             "buffer_size": len(self.buffer),
+            "min_train_samples": self.min_train_samples,
             "total_records": self.total_records_added,
             "total_train_steps": self.total_train_steps,
             "avg_recent_loss": self.avg_recent_loss,
