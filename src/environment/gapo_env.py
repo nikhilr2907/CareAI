@@ -94,6 +94,8 @@ class GAPOTaskAssignmentEnv:
         # Battery level snapshotted when each leg starts navigating, keyed by (task_id, leg_type)
         # for the same reason. Used to compute per-leg distance and energy at completion.
         self._task_battery_snapshots: Dict[Tuple[int, str], float] = {}
+        # Items actually loaded per task, which can be fewer than num_items when the robot is full.
+        self._loaded_items: Dict[int, int] = {}
         self.BATTERY_CAPACITY_WH = 500.0
 
         self.task_creation_actor: TaskCreationActor | None
@@ -219,6 +221,7 @@ class GAPOTaskAssignmentEnv:
         self.current_time = 0.0
         self.last_inventory_check = 0.0
         self._task_battery_snapshots.clear()
+        self._loaded_items.clear()
         self._active_graph.current_time = self.current_time
         self._stochastic_task_timestamps = []
 
@@ -730,19 +733,23 @@ class GAPOTaskAssignmentEnv:
                     self._refresh_task_inventory_context(task)
                     task.sku_stock_level_at_collection = task.current_sku_stock_level
 
+                # Robots only hold pickup and dropoff legs, and a dropoff needs its pickup first.
+                delivered_items = 0
                 if task.leg_type == "pickup":
-                    simulator.load_items(task.num_items)
+                    self._loaded_items[task.task_id] = simulator.load_items(task.num_items)
                     robot.mark_pickup_complete(task.task_id)
-                elif task.task_type == "replenishment":
+                else:
+                    delivered_items = self._loaded_items.pop(task.task_id)
+                if task.leg_type == "dropoff" and task.task_type == "replenishment":
                     to_node = self._active_graph.nodes[task.to_location_index]
                     if task.sku_id:
-                        to_node.restock_sku(task.sku_id, task.num_items)
+                        to_node.restock_sku(task.sku_id, delivered_items)
                         to_node.recalc_category_inventory()
                         to_node.stock_level = sum(
                             v.get("stock", 0.0) for v in to_node.sku_inventory.values()
                         )
                     else:
-                        to_node.restock(task.num_items)
+                        to_node.restock(delivered_items)
 
                     if task.sku_id:
                         self._refresh_task_inventory_context(task)
@@ -767,7 +774,7 @@ class GAPOTaskAssignmentEnv:
                             )
 
                 if task.leg_type == "dropoff":
-                    simulator.complete_task(task.num_items)
+                    simulator.complete_task(delivered_items)
                     robot.mark_dropoff_complete(task.task_id)
 
                 if not getattr(task, "planned_path", None) and robot.planned_path:
@@ -1561,6 +1568,9 @@ class GAPOTaskAssignmentEnv:
             task.task_type = "emergency_manual"
             self.emergency_tasks.append(task)
             emergency_ids.append(task.task_id)
+            lost_items = self._loaded_items.pop(task.task_id)
+            if simulator is not None:
+                simulator.complete_task(lost_items)
 
         if self.fleet_event_logger:
             self.fleet_event_logger.log_robot_offline(

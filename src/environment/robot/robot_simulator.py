@@ -407,9 +407,11 @@ class RobotSimulator:
         self.current_capacity = max(0, self.current_capacity)
         self.active_task_id = None
 
-    def load_items(self, num_items: int):
-        self.current_capacity += num_items
-        self.current_capacity = min(self.current_capacity, self.max_capacity)
+    def load_items(self, num_items: int) -> int:
+        """Load up to num_items within capacity and return how many were loaded."""
+        loaded = min(num_items, self.max_capacity - self.current_capacity)
+        self.current_capacity += loaded
+        return loaded
 
     def start_charging(self):
         self.is_charging = True
