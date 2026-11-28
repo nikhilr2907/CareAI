@@ -958,13 +958,17 @@ class GAPOTaskAssignmentEnv:
                     stockout_count += 1
         self.episode_stockouts = stockout_count
 
+        # Robots at the same node or riding a lift share coordinates without meeting in a corridor.
         collision_distance_m = 0.5
         collision_count = 0
         for i, ri in enumerate(self.robots):
-            if not ri.telemetry:
+            if not ri.telemetry or not self._is_on_corridor_edge(ri.telemetry.current_edge_index):
                 continue
             for rj in self.robots[i + 1 :]:
-                if not rj.telemetry:
+                if (
+                    not rj.telemetry
+                    or rj.telemetry.current_edge_index != ri.telemetry.current_edge_index
+                ):
                     continue
                 dx = ri.telemetry.x - rj.telemetry.x
                 dy = ri.telemetry.y - rj.telemetry.y
@@ -996,6 +1000,10 @@ class GAPOTaskAssignmentEnv:
                     total_reward -= self.break_movement_penalty
 
         return total_reward
+
+    def _is_on_corridor_edge(self, edge_index: int | None) -> bool:
+        """Return whether an edge index names a walked corridor rather than a node or a lift."""
+        return edge_index is not None and not self._active_graph.edges[edge_index].is_lift()
 
     def refresh_task_inventory_contexts(self) -> None:
         """Refresh live inventory-derived fields on pending/queued replenishment tasks; creation-time fields are kept for audit."""
