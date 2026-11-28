@@ -4,6 +4,8 @@ repo_url: https://github.com/nikhilr2907/CareAI
 repo_name: CareAI
 
 docs_dir: docs
+exclude_docs: |
+  /bsa_*
 
 theme:
   name: material

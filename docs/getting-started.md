@@ -35,7 +35,9 @@ python run_deployment.py --config configs/revised_hospital_config_v3.json \
     --headless --max-runtime 3600
 ```
 
-For the pilot, use `configs/ilc_pilot_v1_care_robotics.json` and the checkpoint from `outputs/ilc_sim/checkpoints/`. Use a checkpoint trained on the matching branch because task feature widths differ.
+For the pilot, use `configs/ilc_pilot_v1_care_robotics.json` and the checkpoint from `outputs/ilc_sim/checkpoints/`. Use a checkpoint trained for the matching layout because graph vocabularies and feature widths differ.
+
+New training runs use Fourier features by default. Pass `--input-encoding standard` to keep typed inputs without Fourier expansion. Checkpoints save the encoding and the `typed-v1` input schema, and runners restore that encoding automatically. Earlier checkpoints require retraining.
 
 Drop `--headless` to watch the run in a pygame window. Pass `--help` to any script for its full set of flags.
 

@@ -1,45 +1,46 @@
 # Development
 
+Read the repository's `AGENTS.md` before changing code. Shared changes go to both `main` and the `../pilot_trial` worktree. Preserve each layout's config and graph layer.
+
 ## Set up
 
+Use Python 3.13 in the project environment:
+
 ```bash
-conda activate robotics
 python -m pip install -r requirements-dev.txt -r docs/requirements.txt
 python -m pre_commit install
 ```
 
-The hooks use the active Conda environment.
+Hooks use the active Python environment.
 
-## Before a commit
+## Verify a change
 
 ```bash
 python -m ruff check .
 python -m ruff format --check .
 python -m mypy
-python -m mkdocs build --strict
 python -m pre_commit run --all-files
+python -m mkdocs build --strict
 ```
 
-Use `python -m ruff format .` to apply formatting. The convention hook rejects module docstrings and multiline method docstrings.
+Use `python -m ruff format .` to apply formatting. The convention hook rejects module docstrings and multiline method docstrings. Run `scripts/check_conventions.py` with changed Python paths when checking files directly.
 
-```mermaid
-flowchart LR
-    EDIT[Edit] --> LINT[Ruff and conventions]
-    LINT --> TYPES[Type checks]
-    TYPES --> REVIEW[Review and commit]
-    REVIEW --> CI[CI and documentation build]
+There is no maintained test suite. Verify behaviour with a short simulation:
+
+```bash
+python run_training.py --config configs/small_demo_hospital.json \
+    --iterations 2 --rollout-steps 256 --seed 17 \
+    --stochastic-tasks-per-hour 0 --eval-interval 0
 ```
+
+On `pilot_trial`, use `configs/ilc_pilot_v1_care_robotics.json`. Its normal inventory can produce no assignments in a short run, so check whether PPO ran before treating the smoke as a policy-update check.
 
 ## Type coverage
 
-Mypy checks function bodies throughout `src`, `scripts` and the four runners. Telemetry, tasks, routes, metric helpers and convention tooling also require complete annotations.
+Mypy checks function bodies throughout `src`, `scripts` and the runners. Selected modules have stricter annotation and container checks, including the typed observation layout. Extend strict checks module by module as code is cleaned.
 
-Typed dictionaries describe inventory, logging records and metric summaries. Nullable graph state and robot telemetry have explicit guards. Policy annotations describe the values returned to callers.
+## Integrate the branches
 
-Some functions still accept untyped arguments and third party libraries may lack stubs. Extend their contracts gradually without suppressing errors across a module.
+Run `python tools/branch_audit.py main pilot_trial` after mirroring a change. That tool compares committed revisions, so also inspect the uncommitted diffs when work has not been committed.
 
-## Integration
-
-Run the hooks in the robotics environment before sharing changes. Keep the documentation identical on both branches while preserving their deployment differences.
-
-Require the Quality workflow for pull requests. Agree review ownership, a licence and a release process before external distribution.
+Review changes and run checks on both layouts. Commit only when requested. Propose file deletions as a path and a reason, and wait for approval. Back up untracked files outside the repository before an approved deletion.

@@ -13,7 +13,7 @@ A run calls `reset()` once, then alternates between offering pending tasks to `a
 
 ## reset
 
-`reset()` builds the graph, spawns the robots and returns the first observation, the state dictionary described below. Call it once at the start of an episode.
+`reset()` initialises robots and task state using the graph loaded by the config factory. It returns the first observation, the state dictionary described below. The existing graph and its inventory are reused across resets.
 
 ## assign_task_to_robot
 
@@ -48,17 +48,17 @@ Each call to `reset` or `step` returns a dictionary of plain arrays, built fresh
 
 | Key | Shape | Content |
 | --- | --- | --- |
-| `task_features` | `[13]` on `main` | Continuous features of the first pending task, zeros if none is pending |
+| `task_features` | `[13]` | Continuous values and flags of the first pending task, zeros if none is pending |
 | `task_node_ids` | `[2]` | Pickup and drop node indices of that task, `-1` if none is pending |
 | `task_category_id` | `[]` | Category index of that task, `-1` when unknown |
 | `node_continuous` | `[num_nodes, N]` | Per node continuous features such as stock levels |
-| `node_categorical` | `[num_nodes, 4]` | Node type, department, shift and day type as integer codes |
+| `node_categorical` | `[num_nodes, 4]` | Node type, department or location tag, shift or school period, and day type |
 | `node_sku_features` | `[num_nodes, num_skus, num_categories + 10]` or `None` | Category and stock features in global SKU order |
 | `node_sku_mask` | `[num_nodes, num_skus]` or `None` | Which SKUs are stocked at each node |
-| `edge_features` | `[num_edges, 24]` | Per edge features such as length and congestion, with travel mode one-hot |
+| `edge_features` | `[num_edges, 24]` on hospital, `[num_edges, 16]` on pilot | Length, congestion and layout-specific values and flags |
 | `edge_node_indices` | `[num_edges, 2]` | The two node indices each edge connects |
 | `edge_index` | `[2, num_edges]` | Graph connectivity for the GNN encoder, edges listed in both directions |
-| `robot_features` | `[num_robots, 16]` | Battery, motion, edge progress, load and availability per robot |
+| `robot_features` | `[num_robots, 16]` on hospital, `[num_robots, 15]` on pilot | Battery, motion, edge progress, load and availability per robot |
 | `robot_node_ids` | `[num_robots, 2]` | Current and target node index per robot, `-1` when unknown |
 | `robot_positions` | `[num_robots, 2]` | Robot coordinates, used only to build the fleet proximity graph |
 | `queue_features` | `[18]` | A summary of the pending task queue and the time of day and week |
@@ -67,7 +67,7 @@ Here `num_edges` counts both directions of every physical edge. SKU arrays are a
 
 Identifiers never enter the network as numbers. The policy looks up the GNN embedding of each node id and embeds the category id, with a learned vector for `-1`. Unbounded times are capped and paired with an is-infinite flag. The column order of every float array is defined in `src/environment/state_layout.py`.
 
-Continuous inputs use a running symlog standardiser with smooth compression of extremes. Its statistics stay fixed during each PPO update. Fourier encoding adds sine and cosine features after normalisation for tasks, queues, robots, nodes and edges. Node and edge expansions are projected back to their original widths before graph processing. Flags, one-hot modes and cyclic clock features skip Fourier expansion.
+Continuous inputs use a running symlog standardiser with smooth compression of extremes. Its statistics stay fixed during each PPO update. Fourier encoding adds sine and cosine features after normalisation for tasks, queues, robots, nodes and edges. Node and edge expansions are projected back to their original widths before graph processing. Flags, one-hot modes and cyclic clock features skip Fourier expansion. Hospital edges encode travel mode as one-hot flags. Pilot edges have no mode column.
 
 New training runs use `--input-encoding fourier` by default. Use `--input-encoding standard` for the same typed inputs without Fourier expansion. Checkpoints store the encoding and the `typed-v1` input schema. Training and deployment restore the saved encoding and reject conflicting options. Checkpoints from before the typed inputs require retraining.
 
@@ -99,7 +99,7 @@ class RobotBackend(ABC):
     def get_num_robots(self): ...
 ```
 
-`MockRobotBackend` implements it over a list of `RobotSimulator` objects and is what simulation training and deployment use. `ROSBridgeRobotBackend` implements the same interface over a WebSocket connection to the ROS bridge, described next, and is what real deployment uses. The real environment also requires `set_graph_state`, inventory polling and the completion and failure queues provided by `ROSBridgeRobotBackend`. A custom real backend must implement these additional methods.
+`MockRobotBackend` wraps a list of `RobotSimulator` objects for callers that need the backend interface. The simulation environment itself creates and updates its simulator objects directly. `ROSBridgeRobotBackend` implements the same interface over a WebSocket connection to the ROS bridge, described next, and is what real deployment uses. The real environment also requires `set_graph_state`, inventory polling and the completion and failure queues provided by `ROSBridgeRobotBackend`. A custom real backend must implement these additional methods.
 
 Start the backend with `await backend.start()` and keep its event loop running. Wait for telemetry from each robot before `env.reset()`, which raises `TelemetryUnavailableError` if a reading is missing. Finish with `await backend.stop()`.
 
