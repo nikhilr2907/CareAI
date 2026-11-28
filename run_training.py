@@ -400,9 +400,8 @@ def main():
 
             assignments_this_step = 0
             step_memory_indices = []  # Track memory indices for this step's assignments
-            awaiting_next_state: list[
-                dict
-            ] = []  # open_assignments entries whose post-decision state is the next refresh
+            # open_assignments entries whose post-decision state is the next refresh
+            awaiting_next_state: list[dict] = []
             while len(env.pending_tasks) > 0 and assignments_this_step < max_assignments_per_step:
                 task = env.pending_tasks[0]
                 # Ranking can change the current task since the preceding env.step().
