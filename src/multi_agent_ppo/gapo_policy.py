@@ -439,7 +439,7 @@ class GAPOPolicyNetwork(nn.Module):
                 dim=0,
             )
 
-        action_logits, _ = self.attention_module(
+        action_logits = self.attention_module(
             encoded.task_embedding, encoded.robot_embeddings, encoded.node_embeddings, mask_tensor
         )
 

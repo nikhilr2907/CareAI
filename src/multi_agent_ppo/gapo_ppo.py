@@ -3,7 +3,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 
@@ -84,7 +83,6 @@ class GAPOPPO:
         critic_coef: float = 0.5,
         entropy_coef: float = 0.01,
         min_adv_std: float = 1e-3,
-        normalize_returns=True,
         ranking_max_pairs_per_group: int = 64,
         ranking_min_adv_gap: float = 1e-4,
         lambda_ranking: float = 0.05,
@@ -101,7 +99,6 @@ class GAPOPPO:
         self.eps_clip = eps_clip
         self.K_epochs = K_epochs
         self.lambda_gae = lambda_gae
-        self.normalize_returns = normalize_returns
         self.device = torch.device(device)
         self.logger = logger if logger is not None else logging.getLogger(__name__)
         self.critic_coef = critic_coef
@@ -171,8 +168,6 @@ class GAPOPPO:
                 "_forward_batched",
                 torch.compile(self.policy._forward_batched, dynamic=True),
             )
-
-        self.MseLoss = nn.MSELoss()
 
         actor_lr = actor_lr if actor_lr is not None else lr
         critic_lr = critic_lr if critic_lr is not None else lr
@@ -465,7 +460,7 @@ class GAPOPPO:
             surr2 = clipped_ratios * advantages
 
             actor_loss = -torch.min(surr1, surr2).mean()
-            critic_loss = 0.5 * self.MseLoss(state_values, returns)
+            critic_loss = 0.5 * F.mse_loss(state_values, returns)
             entropy_loss = -self.entropy_coef * dist_entropy.mean()
 
             # Ranking loss for task scorer (#6) reuses this epoch's context tensors
