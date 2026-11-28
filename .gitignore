@@ -54,3 +54,6 @@ tests/
 # Local setup guide
 /docs/getting-started.md
 /docs/development.md
+
+# Hospital and site configs (local only, not shared)
+configs/
