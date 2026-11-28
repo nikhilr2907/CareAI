@@ -33,6 +33,17 @@ def seed_all(seed: int) -> None:
     torch.manual_seed(seed)
 
 
+DEFAULT_REWARD_SCALE = 1.0
+
+
+def scale_credit(credit: float, reward_scale: float, reward_clip: float | None) -> float:
+    """Scale a per-task credit and clip it the same way for training and evaluation."""
+    scaled = credit * reward_scale
+    if reward_clip is not None and reward_clip > 0:
+        return float(np.clip(scaled, -reward_clip, reward_clip))
+    return scaled
+
+
 @contextmanager
 def preserve_rng_state() -> Iterator[None]:
     """Restore the Python, NumPy and Torch generators on exit so side work leaves training unchanged."""
@@ -217,7 +228,10 @@ def parse_args():
         help="Clip per-step rewards to [-reward_clip, reward_clip] (default: 200)",
     )
     parser.add_argument(
-        "--reward-scale", type=float, default=1.0, help="Scale per-step rewards (default: 1.0)"
+        "--reward-scale",
+        type=float,
+        default=DEFAULT_REWARD_SCALE,
+        help=f"Scale per-task credits (default: {DEFAULT_REWARD_SCALE})",
     )
     parser.add_argument(
         "--warmup-iters",
@@ -527,6 +541,7 @@ def run_evaluation(
     max_assignments_per_step,
     timesteps_per_decision,
     reward_clip,
+    reward_scale,
     use_baseline=False,
     output_dir=None,
     on_step=None,
@@ -546,6 +561,7 @@ def run_evaluation(
                 max_assignments_per_step,
                 timesteps_per_decision,
                 reward_clip,
+                reward_scale,
                 use_baseline,
                 output_dir,
                 on_step,
@@ -563,6 +579,7 @@ def _evaluation_rollout(
     max_assignments_per_step,
     timesteps_per_decision,
     reward_clip,
+    reward_scale,
     use_baseline,
     output_dir,
     on_step=None,
@@ -627,13 +644,15 @@ def _evaluation_rollout(
                 if task.get_time_to_deadline(eval_env.current_time) < 0:
                     late_at_assignment += 1
             before = eval_env.current_time
-            state, step_reward, done, _ = eval_env.step(dt=timesteps_per_decision)
+            state, _, done, info = eval_env.step(dt=timesteps_per_decision)
             metrics.record_step(eval_env, eval_env.current_time - before)
             if on_step is not None:
                 on_step(eval_env, metrics)
-            if reward_clip is not None and reward_clip > 0:
-                step_reward = float(np.clip(step_reward, -reward_clip, reward_clip))
-            eval_reward += step_reward
+            # Matches the training reward: per-task credits, scaled and clipped per task.
+            eval_reward += sum(
+                scale_credit(credit, reward_scale, reward_clip)
+                for credit in info["task_completion_credits"].values()
+            )
             if done:
                 break
         return {

@@ -29,6 +29,7 @@ from src.utils.training_utils import (
     parse_args,
     preserve_rng_state,
     run_evaluation,
+    scale_credit,
     score_and_resort_robot_queues,
     seed_all,
     select_nearest_robot,
@@ -539,9 +540,7 @@ def main():
                 raw_leg_reward = float(
                     completed_leg_credits.get((leg_task.task_id, leg_task.leg_type), 0.0)
                 )
-                scaled_leg_reward = raw_leg_reward * reward_scale
-                if reward_clip is not None and reward_clip > 0:
-                    scaled_leg_reward = float(np.clip(scaled_leg_reward, -reward_clip, reward_clip))
+                scaled_leg_reward = scale_credit(raw_leg_reward, reward_scale, reward_clip)
                 task_logger.log_completion(
                     leg_task.task_id,
                     scaled_leg_reward,
@@ -573,9 +572,7 @@ def main():
             # Route each completion bonus to the causal memory slot; cross-rollout completions go via closed_buffer.
             released_ids = set(info.get("released_task_ids", []))
             for parent_id, bonus in task_completion_credits.items():
-                scaled_bonus = bonus * reward_scale
-                if reward_clip is not None and reward_clip > 0:
-                    scaled_bonus = float(np.clip(scaled_bonus, -reward_clip, reward_clip))
+                scaled_bonus = scale_credit(bonus, reward_scale, reward_clip)
 
                 # Released tasks were requeued, not delivered: only their assignment slot is closed here.
                 if parent_id not in released_ids:
@@ -927,6 +924,7 @@ def main():
                         max_assignments_per_step,
                         timesteps_per_decision,
                         reward_clip,
+                        reward_scale,
                         use_baseline=False,
                     )
                     baseline_env, _ = create_env_with_config(current_config_idx, for_eval=True)
@@ -938,6 +936,7 @@ def main():
                         max_assignments_per_step,
                         timesteps_per_decision,
                         reward_clip,
+                        reward_scale,
                         use_baseline=True,
                     )
                     eval_rows.append((seed, policy_metrics, baseline_metrics))

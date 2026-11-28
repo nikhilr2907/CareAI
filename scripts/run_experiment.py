@@ -220,6 +220,7 @@ def evaluate(args, runtime, on_step=None):
         10,
         10.0,
         200.0,
+        runtime.DEFAULT_REWARD_SCALE,
         use_baseline=args.mode == "baseline",
         output_dir=args.output_dir,
         on_step=on_step,
