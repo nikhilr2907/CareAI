@@ -21,6 +21,7 @@ from .gapo_gnn_encoders import (
     InputExpanderFactory,
 )
 from .gapo_policy import ActionEvaluation, GAPOPolicyNetwork, TaskInputs
+from .learned_edge_cost import EdgeCostManager
 from .task_creation_actor import TaskCreationActor
 
 
@@ -190,16 +191,26 @@ class GAPOPPO:
         )
 
         # Task creation actor (#7/#8) — separate optimizer, separate loss signal
-        self.task_creation_actor = task_creation_actor
         self.lambda_creation_scorer = lambda_creation_scorer
         self.lambda_creation_factorizer = lambda_creation_factorizer
         self.lambda_creation_kl = lambda_creation_kl
-        self.edge_cost_manager = edge_cost_manager
+        self.lr_creation = lr_creation
         self.creation_optimizer: optim.Adam | None
-        if task_creation_actor is not None:
-            self.creation_optimizer = optim.Adam(task_creation_actor.parameters(), lr=lr_creation)
-        else:
-            self.creation_optimizer = None
+        self.bind_environment(task_creation_actor, edge_cost_manager)
+
+    def bind_environment(
+        self,
+        task_creation_actor: Optional[TaskCreationActor],
+        edge_cost_manager: Optional[EdgeCostManager],
+    ) -> None:
+        """Point PPO at an environment's task creation actor and edge cost model."""
+        self.task_creation_actor = task_creation_actor
+        self.edge_cost_manager = edge_cost_manager
+        self.creation_optimizer = (
+            optim.Adam(task_creation_actor.parameters(), lr=self.lr_creation)
+            if task_creation_actor is not None
+            else None
+        )
 
     def select_action(
         self,

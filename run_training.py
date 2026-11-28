@@ -1,11 +1,13 @@
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from src.analytics.realtime_collector import RealtimeAnalyticsCollector
+from src.environment.gapo_env import GAPOTaskAssignmentEnv
 from src.environment.graph.config_loader import list_available_configs
 from src.environment.state_layout import (
     QUEUE_FEATURE_NAMES,
@@ -35,6 +37,42 @@ from src.utils.training_utils import (
     select_nearest_robot,
     setup_logging_and_output,
 )
+
+# Embedding table size used when a config lists no departments.
+DEFAULT_NUM_DEPARTMENTS = 10
+
+
+@dataclass(frozen=True)
+class PolicyInputDims:
+    """Graph-dependent input sizes that a policy network is built for."""
+
+    base_node_dim: int
+    sku_feat_dim: int | None
+    edge_feat_dim: int
+    num_departments: int
+    num_categories: int
+
+
+def policy_input_dims(env: GAPOTaskAssignmentEnv) -> PolicyInputDims:
+    """Read the policy input sizes an environment's graph produces."""
+    graph = env.graph_state
+    if graph is None:
+        raise ValueError("The environment has no graph loaded")
+    if graph.category_order:
+        base_node_dim = graph.get_node_features_with_category_stats()[0].shape[1]
+        sku_feat_dim = graph.get_node_sku_features()[0].shape[2]
+    else:
+        base_node_dim = graph.get_node_features_complete()[0].shape[1]
+        sku_feat_dim = None
+    return PolicyInputDims(
+        base_node_dim=base_node_dim,
+        sku_feat_dim=sku_feat_dim,
+        edge_feat_dim=graph.get_edge_features_complete()[0].shape[1],
+        num_departments=(
+            len(graph.department_order) if graph.department_order else DEFAULT_NUM_DEPARTMENTS
+        ),
+        num_categories=len(graph.category_order or []),
+    )
 
 
 def main():
@@ -239,30 +277,21 @@ def main():
     env, current_config_desc = create_env_with_config(current_config_idx)
     analytics.sku_logger = env.sku_logger
     analytics.initialize(env.graph_state.nodes)
-    if getattr(env.graph_state, "category_order", None):
-        base_node_dim = env.graph_state.get_node_features_with_category_stats()[0].shape[1]
-        sku_feat_dim = env.graph_state.get_node_sku_features()[0].shape[2]
-    else:
-        base_node_dim = 8
-        sku_feat_dim = None
-    edge_feat_dim = env.graph_state.get_edge_features_complete()[0].shape[1]
+    input_dims = policy_input_dims(env)
+    sku_feat_dim = input_dims.sku_feat_dim
     sku_embed_dim = 16
-    node_continuous_dim = base_node_dim + (sku_embed_dim if sku_feat_dim is not None else 0)
-
-    num_departments = (
-        len(env.graph_state.department_order)
-        if getattr(env.graph_state, "department_order", None)
-        else 10
+    node_continuous_dim = input_dims.base_node_dim + (
+        sku_embed_dim if sku_feat_dim is not None else 0
     )
     num_shift_periods = 4  # night, morning, afternoon, evening
 
     ppo = GAPOPPO(
         node_continuous_dim=node_continuous_dim,
         num_node_types=4,
-        num_departments=num_departments,
+        num_departments=input_dims.num_departments,
         num_shift_periods=num_shift_periods,
         num_day_types=2,
-        edge_feat_dim=edge_feat_dim,
+        edge_feat_dim=input_dims.edge_feat_dim,
         node_type_embedding_dim=8,
         department_embedding_dim=16,
         shift_embedding_dim=4,
@@ -270,7 +299,7 @@ def main():
         robot_feat_dim=len(ROBOT_FEATURE_NAMES),
         task_feat_dim=len(TASK_FEATURE_NAMES),
         queue_feat_dim=len(QUEUE_FEATURE_NAMES),
-        num_categories=len(env.graph_state.category_order or []),
+        num_categories=input_dims.num_categories,
         sku_feat_dim=sku_feat_dim,
         sku_embed_dim=sku_embed_dim,
         hidden_dim=hidden_dim,
@@ -743,6 +772,17 @@ def main():
             logger.info(f"{'=' * 80}\n")
 
             env, current_config_desc = create_env_with_config(current_config_idx)
+            new_dims = policy_input_dims(env)
+            if new_dims != input_dims:
+                raise ValueError(
+                    f"Curriculum config {current_config_desc} needs policy inputs {new_dims}, "
+                    f"but the policy was built for {input_dims}"
+                )
+            ppo.bind_environment(env.task_creation_actor, env.edge_cost_manager)
+            analytics.sku_logger = env.sku_logger
+            # Task ids restart in the new environment, so old open assignments would match new tasks.
+            open_assignments.clear()
+            closed_buffer.clear()
             state_dict = env.reset()
 
             config_rewards = []
