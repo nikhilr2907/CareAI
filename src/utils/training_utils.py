@@ -5,6 +5,8 @@ import json
 import logging
 import random
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -29,6 +31,21 @@ def seed_all(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
+
+@contextmanager
+def preserve_rng_state() -> Iterator[None]:
+    """Restore the Python, NumPy and Torch generators on exit so side work leaves training unchanged."""
+    saved = (random.getstate(), np.random.get_state(), torch.random.get_rng_state())
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    try:
+        yield
+    finally:
+        random.setstate(saved[0])
+        np.random.set_state(saved[1])
+        torch.random.set_rng_state(saved[2])
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
 
 
 def parse_args():
@@ -515,31 +532,25 @@ def run_evaluation(
     on_step=None,
 ):
     """Evaluate without changing the training process's random-number streams."""
-    saved = (random.getstate(), np.random.get_state(), torch.random.get_rng_state())
-    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
     model = policy.policy if policy is not None else None
     was_training = model.training if model is not None else None
     if model is not None:
         model.eval()
     try:
-        return _evaluation_rollout(
-            eval_env,
-            eval_steps,
-            eval_seed,
-            policy,
-            max_assignments_per_step,
-            timesteps_per_decision,
-            reward_clip,
-            use_baseline,
-            output_dir,
-            on_step,
-        )
+        with preserve_rng_state():
+            return _evaluation_rollout(
+                eval_env,
+                eval_steps,
+                eval_seed,
+                policy,
+                max_assignments_per_step,
+                timesteps_per_decision,
+                reward_clip,
+                use_baseline,
+                output_dir,
+                on_step,
+            )
     finally:
-        random.setstate(saved[0])
-        np.random.set_state(saved[1])
-        torch.random.set_rng_state(saved[2])
-        if cuda_states is not None:
-            torch.cuda.set_rng_state_all(cuda_states)
         if model is not None:
             model.train(bool(was_training))
 

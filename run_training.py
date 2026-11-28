@@ -27,6 +27,7 @@ from src.utils.training_utils import (
     log_eval_comparison,
     log_gpu_memory,
     parse_args,
+    preserve_rng_state,
     run_evaluation,
     score_and_resort_robot_queues,
     seed_all,
@@ -890,7 +891,28 @@ def main():
                     pct = 100.0 * ec["buffer_size"] / max(1, ec.get("min_train_samples", 100))
                     logger.info(f"  EdgeCost warmup: {ec['buffer_size']}/100 records ({pct:.0f}%)")
 
-            if args.eval_interval > 0 and iteration % args.eval_interval == 0:
+            if iteration % (log_interval * 10) == 0:
+                log_gpu_memory(logger)
+
+            task_logger.log_iteration_summary(iteration)
+
+            if iteration % 50 == 0:
+                analytics.increment_iteration()
+
+            if iteration % 50 == 0:
+                snapshot_dir = output_dir / f"metrics_snapshot_iter{iteration}"
+                task_logger.plot_metrics(snapshot_dir)
+                logger.info(f"Metrics snapshot saved to iter {iteration}")
+
+                analytics.plot_snapshot(final=False)
+                analytics.save_metrics_json()
+                logger.info(f"Analytics snapshot saved to iter {iteration}")
+
+            logger.info("-" * 80)
+
+        if args.eval_interval > 0 and iteration % args.eval_interval == 0:
+            # Building eval environments draws from the global generators, so they are restored after.
+            with preserve_rng_state():
                 eval_rows = []
                 for seed in args.eval_seeds:
                     # Policy side runs the full learned system, including the trained edge-cost model (read-only).
@@ -922,25 +944,6 @@ def main():
                 log_eval_comparison(
                     eval_rows, iteration, output_dir / "logs" / "eval_comparison.csv", logger
                 )
-
-            if iteration % (log_interval * 10) == 0:
-                log_gpu_memory(logger)
-
-            task_logger.log_iteration_summary(iteration)
-
-            if iteration % 50 == 0:
-                analytics.increment_iteration()
-
-            if iteration % 50 == 0:
-                snapshot_dir = output_dir / f"metrics_snapshot_iter{iteration}"
-                task_logger.plot_metrics(snapshot_dir)
-                logger.info(f"Metrics snapshot saved to iter {iteration}")
-
-                analytics.plot_snapshot(final=False)
-                analytics.save_metrics_json()
-                logger.info(f"Analytics snapshot saved to iter {iteration}")
-
-            logger.info("-" * 80)
 
         if iteration % save_interval == 0:
             save_path = checkpoint_dir / f"gapo_iter{iteration}.pth"
