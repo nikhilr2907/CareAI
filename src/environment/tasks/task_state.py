@@ -145,32 +145,3 @@ class Task(_TaskExecutionMetrics):
     def get_category_index(self) -> int:
         """Return the category index into the graph category order, or MISSING_ID when unknown."""
         return int(self.category_id) if self.category_id >= 0 else MISSING_ID
-
-
-@dataclass
-class TaskQueue:
-    """Manages a queue of tasks with ranking capabilities."""
-
-    tasks: List[Task] = field(default_factory=list)
-
-    def add_task(self, task: Task) -> None:
-        """Add a task to the queue."""
-        self.tasks.append(task)
-
-    def remove_task(self, task_id: int) -> None:
-        """Remove a task by ID."""
-        self.tasks = [t for t in self.tasks if t.task_id != task_id]
-
-    def get_task(self, task_index: int) -> Optional[Task]:
-        """Get task by index."""
-        if 0 <= task_index < len(self.tasks):
-            return self.tasks[task_index]
-        return None
-
-    def get_task_count(self) -> int:
-        """Get current number of tasks."""
-        return len(self.tasks)
-
-    def clear(self) -> None:
-        """Clear all tasks from queue."""
-        self.tasks.clear()

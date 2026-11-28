@@ -114,11 +114,6 @@ class GraphEdge:
             return min(counts)
         return 0
 
-    def set_equipment_count(self, category: str, count: int) -> None:
-        if category not in self._EQUIPMENT_SPECS:
-            raise ValueError(f"Unknown equipment category: {category}")
-        self.equipment_counts[category] = max(0, int(count))
-
     _BED_WIDTH_M = 1.0  # bed + porter's clearance; eaten out of corridor_width directly
     _BED_EQUIVALENCE = 4.0  # bed + porter vs. one robot -- wide, slow, can't be routed around
     _JAM_DENSITY_PER_M2 = 1.5  # occupant-equivalents per m^2 at which flow stops

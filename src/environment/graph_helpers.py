@@ -136,99 +136,6 @@ def dijkstra_shortest_path(
     return path, distances[goal_node_idx]
 
 
-def estimate_travel_time(robot, task, graph_state) -> float:
-    """Estimate travel time from robot's current location to task start."""
-    path, cost = dijkstra_shortest_path(
-        robot.current_node_index, task.from_location_index, graph_state
-    )
-
-    return cost
-
-
-def estimate_path_congestion(robot, task, graph_state) -> float:
-    """Estimate average congestion along robot's path to task."""
-    path, _ = dijkstra_shortest_path(
-        robot.current_node_index, task.from_location_index, graph_state
-    )
-
-    if len(path) <= 1:
-        return 0.0
-
-    congestion_scores = []
-
-    # Find edges along path
-    for i in range(len(path) - 1):
-        from_idx = path[i]
-        to_idx = path[i + 1]
-
-        from_node_id = graph_state.nodes[from_idx].node_id
-        to_node_id = graph_state.nodes[to_idx].node_id
-
-        # Find corresponding edge
-        for edge in graph_state.edges:
-            if (edge.from_node == from_node_id and edge.to_node == to_node_id) or (
-                edge.to_node == from_node_id and edge.from_node == to_node_id
-            ):
-                # Compute congestion: clutter + active robots
-                edge_congestion = edge.clutter_level + len(edge.active_robot_ids) * 0.2
-                congestion_scores.append(edge_congestion)
-                break
-
-    if not congestion_scores:
-        return 0.0
-
-    return np.mean(congestion_scores)
-
-
-def compute_graph_distance(robot, task, graph_state) -> float:
-    """Compute graph distance (number of hops) from robot to task."""
-    path, _ = dijkstra_shortest_path(
-        robot.current_node_index, task.from_location_index, graph_state
-    )
-
-    return float(len(path) - 1)  # Number of edges = nodes - 1
-
-
-def compute_graph_metrics(graph_state, current_task) -> np.ndarray:
-    """Compute aggregated graph statistics."""
-    # Global metrics
-    all_edge_weights = [e.current_weight for e in graph_state.edges]
-    mean_congestion = np.mean(all_edge_weights) if all_edge_weights else 0.0
-    max_congestion = np.max(all_edge_weights) if all_edge_weights else 0.0
-
-    # Local metrics (around task locations)
-    start_node = graph_state.get_node_by_index(current_task.from_location_index)
-    end_node = graph_state.get_node_by_index(current_task.to_location_index)
-
-    # Find edges connected to task start node
-    start_edges = [
-        e
-        for e in graph_state.edges
-        if e.from_node == start_node.node_id or e.to_node == start_node.node_id
-    ]
-    start_congestion = np.mean([e.current_weight for e in start_edges]) if start_edges else 0.0
-
-    # Find edges connected to task end node
-    end_edges = [
-        e
-        for e in graph_state.edges
-        if e.from_node == end_node.node_id or e.to_node == end_node.node_id
-    ]
-    end_congestion = np.mean([e.current_weight for e in end_edges]) if end_edges else 0.0
-
-    return np.array(
-        [
-            mean_congestion,
-            max_congestion,
-            float(start_node.is_cluttered),
-            float(end_node.is_cluttered),
-            start_congestion,
-            end_congestion,
-        ],
-        dtype=np.float32,
-    )
-
-
 # REGION-BASED POSITION MAPPING
 # These functions map continuous (x, y) positions to graph nodes/edges
 
@@ -258,38 +165,6 @@ def compute_edge_progress(robot_x: float, robot_y: float, graph_state, edge_inde
 
     edge = graph_state.edges[edge_index]
     return edge.compute_progress(robot_x, robot_y)
-
-
-def update_robot_graph_position(robot, graph_state):
-    """Update robot's graph-aware position (current_node_index, current_edge_index, edge_progress)"""
-    if robot.telemetry is None:
-        return
-
-    robot_x = robot.telemetry.x
-    robot_y = robot.telemetry.y
-
-    # First check if robot is in a node region
-    node_idx = get_current_node_index(robot_x, robot_y, graph_state)
-
-    if node_idx is not None:
-        # Robot is in a node region
-        robot.telemetry.current_node_index = node_idx
-        robot.telemetry.current_edge_index = None
-        robot.telemetry.edge_progress = 0.0
-    else:
-        # Robot is in corridor - find which edge
-        edge_idx = get_current_edge_index(robot_x, robot_y, graph_state)
-
-        if edge_idx is not None:
-            # Robot is on an edge
-            robot.telemetry.current_node_index = None
-            robot.telemetry.current_edge_index = edge_idx
-            robot.telemetry.edge_progress = compute_edge_progress(
-                robot_x, robot_y, graph_state, edge_idx
-            )
-        else:
-            # Robot is in unmapped space - keep previous values
-            pass
 
 
 def estimate_travel_distance(robot, target_node_idx: int, graph_state) -> float:
@@ -336,67 +211,6 @@ def estimate_travel_distance(robot, target_node_idx: int, graph_state) -> float:
         return np.sqrt(
             (target_node.center_x - robot_x) ** 2 + (target_node.center_y - robot_y) ** 2
         )
-
-
-def _distances_to_targets(start_idx, target_indices, graph_state, adjacency) -> List[float]:
-    """Run one search and retain the scalar helper's unreachable fallback."""
-    distances = {index: float("inf") for index in adjacency}
-    distances[start_idx] = 0.0
-    queue = [(0.0, start_idx)]
-    while queue:
-        current_distance, current_idx = heapq.heappop(queue)
-        if current_distance > distances[current_idx]:
-            continue
-        for neighbor, weight in adjacency[current_idx]:
-            distance = current_distance + weight
-            if distance < distances[neighbor]:
-                distances[neighbor] = distance
-                heapq.heappush(queue, (distance, neighbor))
-    start = graph_state.nodes[start_idx]
-    return [
-        distances[target]
-        if distances[target] != float("inf")
-        else np.sqrt(
-            (start.x - graph_state.nodes[target].x) ** 2
-            + (start.y - graph_state.nodes[target].y) ** 2
-        )
-        for target in target_indices
-    ]
-
-
-def estimate_travel_distances(robot, target_node_indices: List[int], graph_state) -> List[float]:
-    """Match scalar travel estimates using one search per source without caching."""
-    if not target_node_indices:
-        return []
-    if robot.current_node_index is not None:
-        adjacency = _build_weighted_adjacency(graph_state, len(graph_state.nodes))
-        return _distances_to_targets(
-            robot.current_node_index, target_node_indices, graph_state, adjacency
-        )
-    if robot.telemetry and _is_valid_edge_index(robot.telemetry.current_edge_index, graph_state):
-        edge = graph_state.edges[robot.telemetry.current_edge_index]
-        from_idx = get_node_index_by_id(edge.from_node, graph_state)
-        to_idx = get_node_index_by_id(edge.to_node, graph_state)
-        if from_idx is None or to_idx is None:
-            raise ValueError("Corridor endpoints are not present in the graph")
-        adjacency = _build_weighted_adjacency(graph_state, len(graph_state.nodes))
-        from_end = _distances_to_targets(to_idx, target_node_indices, graph_state, adjacency)
-        from_start = _distances_to_targets(from_idx, target_node_indices, graph_state, adjacency)
-        progress = robot.telemetry.edge_progress
-        return [
-            (1.0 - progress) * edge.distance_m + end
-            if end < start
-            else progress * edge.distance_m + start
-            for end, start in zip(from_end, from_start)
-        ]
-    robot_x, robot_y = robot.current_position
-    return [
-        np.sqrt(
-            (graph_state.nodes[target].center_x - robot_x) ** 2
-            + (graph_state.nodes[target].center_y - robot_y) ** 2
-        )
-        for target in target_node_indices
-    ]
 
 
 def estimate_energy_distances(
@@ -473,23 +287,9 @@ def estimate_energy_distances(
     return [distances[target] for target in target_node_indices]
 
 
-def estimate_energy_distance(
-    robot, target_node_idx: int, graph_state, *, current_target_node=None
-) -> float:
-    """Scalar counterpart of estimate_energy_distances, in propulsion metres."""
-    return estimate_energy_distances(
-        robot, [target_node_idx], graph_state, current_target_node=current_target_node
-    )[0]
-
-
 def get_node_index_by_id(node_id: str, graph_state) -> Optional[int]:
     """Get node index from node ID."""
     for idx, node in enumerate(graph_state.nodes):
         if node.node_id == node_id:
             return idx
     return None
-
-
-def euclidean_distance(x1: float, y1: float, x2: float, y2: float) -> float:
-    """Calculate Euclidean distance between two points."""
-    return np.sqrt((x2 - x1) ** 2 + (y2 - y1) ** 2)

@@ -60,10 +60,6 @@ class RobotBackend(ABC):
     def send_path_command(self, robot_id: int, path: List[int], task_id: int, num_items: int):
         pass
 
-    @abstractmethod
-    def get_num_robots(self) -> int:
-        pass
-
 
 class MockRobotBackend(RobotBackend):
     """Simulator-backed robot backend for testing; replace with ROSBridgeRobotBackend in deployment."""
@@ -103,14 +99,6 @@ class MockRobotBackend(RobotBackend):
 
         sim = self.robot_simulators[robot_id]
         sim.set_path(path, task_id, num_items)
-
-    def update_simulators(self, time_delta: float, start_time: float):
-        """Update all simulators; this has no real-deployment equivalent since real robots move on their own."""
-        for sim in self.robot_simulators:
-            sim.update(time_delta, start_time)
-
-    def get_num_robots(self) -> int:
-        return len(self.robot_simulators)
 
 
 class _BridgeTaskProxy:
@@ -343,9 +331,6 @@ class ROSBridgeRobotBackend(RobotBackend):
                 exc_info=True,
             )
             return False
-
-    def get_num_robots(self) -> int:
-        return self._num_robots
 
     def get_location_inventories(self) -> Dict[str, Any]:
         """Get latest location inventories from the bridge; shared across robots, sourced from client 0."""

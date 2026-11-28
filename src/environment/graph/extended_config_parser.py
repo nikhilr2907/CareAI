@@ -1,7 +1,7 @@
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 logger = logging.getLogger(__name__)
 
@@ -118,92 +118,3 @@ class ExtendedConfigParser:
             patient_info=node_data.get("patient_info", {}),
             priority_items=priority_items,
         )
-
-    def get_node_by_id(self, node_id: str) -> Optional[ExtendedNodeConfig]:
-        for node in self.nodes:
-            if node.node_id == node_id:
-                return node
-        return None
-
-    def get_nodes_by_type(self, node_type: str) -> List[ExtendedNodeConfig]:
-        return [node for node in self.nodes if node.node_type == node_type]
-
-    def get_item_info(self, item_id: str) -> Optional[ItemInfo]:
-        return self.item_database.get(item_id)
-
-    def get_nodes_with_item(self, item_id: str) -> List[ExtendedNodeConfig]:
-        nodes_with_item = []
-        for node in self.nodes:
-            for category in node.inventory_categories.values():
-                if item_id in category.items:
-                    nodes_with_item.append(node)
-                    break
-        return nodes_with_item
-
-    def get_category_consumption(self, node_id: str, category_name: str) -> float:
-        node = self.get_node_by_id(node_id)
-        if node and category_name in node.inventory_categories:
-            return node.inventory_categories[category_name].consumption_rate
-        return 0.0
-
-    def get_total_consumption(self, node_id: str) -> float:
-        node = self.get_node_by_id(node_id)
-        if not node:
-            return 0.0
-
-        total = sum(cat.consumption_rate for cat in node.inventory_categories.values())
-        return total
-
-    def get_equipment_list(self, node_id: str) -> List[str]:
-        node = self.get_node_by_id(node_id)
-        if node and node.construction:
-            return node.construction.equipment
-        return []
-
-    def get_controlled_substances(self) -> List[str]:
-        return [
-            item_id for item_id, item in self.item_database.items() if item.controlled_substance
-        ]
-
-    def needs_temperature_control(self, item_id: str) -> bool:
-        item = self.get_item_info(item_id)
-        return item.temperature_sensitive if item else False
-
-    def summarize(self):
-        logger.debug(f"\n{'=' * 60}")
-        logger.debug(f"Config: {self.name}")
-        logger.debug(f"{'=' * 60}")
-
-        logger.debug("\nMetadata:")
-        for key, value in self.metadata.items():
-            logger.debug(f"  {key}: {value}")
-
-        logger.debug(f"\nNodes ({len(self.nodes)}):")
-        for node in self.nodes:
-            logger.debug(f"\n  {node.node_id}: {node.name} ({node.node_type})")
-            logger.debug(f"    Position: {node.pos}, Size: {node.size}")
-
-            if node.construction:
-                logger.debug(f"    Equipment: {len(node.construction.equipment)} items")
-                if node.construction.num_beds > 0:
-                    logger.debug(f"    Beds: {node.construction.num_beds}")
-
-            if node.inventory_categories:
-                logger.debug(f"    Inventory categories: {len(node.inventory_categories)}")
-                for cat_name, cat in node.inventory_categories.items():
-                    logger.debug(
-                        f"      - {cat_name}: {cat.stock_level}/{cat.max_stock} "
-                        f"(consumption: {cat.consumption_rate}/hr)"
-                    )
-
-            if node.patient_info:
-                spec = node.patient_info.get("specialization", "N/A")
-                logger.debug(f"    Specialization: {spec}")
-
-        logger.debug(f"\nItem Database: {len(self.item_database)} items")
-        controlled = self.get_controlled_substances()
-        if controlled:
-            logger.debug(f"  Controlled substances: {len(controlled)}")
-
-        logger.debug(f"\nEdges: {len(self.edges)}")
-        logger.debug(f"{'=' * 60}\n")

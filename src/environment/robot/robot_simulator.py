@@ -63,18 +63,6 @@ class EdgeTraversalRecord:
             return 1.0
         return self.actual_traversal_time / base
 
-    @property
-    def velocity_variance(self) -> float:
-        if len(self.velocity_samples) < 2:
-            return 0.0
-        return float(np.var(self.velocity_samples))
-
-    @property
-    def avg_velocity_ratio(self) -> float:
-        if not self.velocity_samples or self.max_v_ms <= 0:
-            return 1.0
-        return float(np.mean(self.velocity_samples)) / self.max_v_ms
-
     def to_feature_vector(self) -> np.ndarray:
         """Return the learned edge cost input row, ordered as EDGE_COST_FEATURE_NAMES."""
         return np.array(

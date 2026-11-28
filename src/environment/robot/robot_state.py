@@ -1,8 +1,6 @@
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional, Set
 
-import numpy as np
-
 from .robot_telemetry import RobotTelemetry
 
 if TYPE_CHECKING:
@@ -93,11 +91,6 @@ class RobotState:
         return len(self.task_queue) == 0
 
     @property
-    def can_accept_task(self) -> bool:
-        """Robot can accept tasks even when busy if it has capacity and not charging."""
-        return self.available_capacity > 0 and not self.is_charging
-
-    @property
     def is_charging(self) -> bool:
         """Check if robot is currently charging."""
         if self.telemetry:
@@ -128,34 +121,6 @@ class RobotState:
             self.task_queue = [current_task] + remaining
         else:
             self.task_queue = remaining
-
-    def defer_pickups_if_full(self):
-        """Move pickup tasks to overflow when at capacity (keeps current task)."""
-        if self.current_load >= self.max_capacity:
-            if not self.task_queue:
-                return
-            current_task = self.task_queue[0]
-            remaining = self.task_queue[1:]
-            keep = []
-            deferred_parent_ids = set()
-            for task in remaining:
-                if getattr(task, "leg_type", "full") == "pickup":
-                    self.overflow_queue.append(task)
-                    deferred_parent_ids.add(task.task_id)
-                else:
-                    keep.append(task)
-            if deferred_parent_ids:
-                still_keep = []
-                for task in keep:
-                    if (
-                        getattr(task, "leg_type", "full") == "dropoff"
-                        and task.task_id in deferred_parent_ids
-                    ):
-                        self.overflow_queue.append(task)
-                    else:
-                        still_keep.append(task)
-                keep = still_keep
-            self.task_queue = [current_task] + keep
 
     def promote_from_overflow(self):
         """Promote top-scored overflow tasks into main queue based on capacity."""
@@ -205,13 +170,6 @@ class RobotState:
             self.task_queue = [current_task] + remaining
         else:
             self.task_queue = remaining
-
-    def defer_current_task(self):
-        """Defer the current task to overflow (used when prerequisites are unmet)."""
-        if not self.task_queue:
-            return
-        current_task = self.task_queue.pop(0)
-        self.overflow_queue.append(current_task)
 
     def demote_current_task(self):
         """Move current task to the end of the main queue."""
@@ -304,22 +262,6 @@ class RobotState:
     def get_total_queued_items(self) -> int:
         """Get total number of items across all queued tasks."""
         return sum(task.num_items for task in self.task_queue)
-
-    def can_accept_items(self, num_items: int) -> bool:
-        """Check if robot can accept additional items."""
-        total_items = self.current_load + self.get_total_queued_items()
-        return (total_items + num_items) <= self.max_capacity
-
-    def compute_distances_to_nodes(self, graph_state) -> np.ndarray:
-        """Compute Euclidean distances from robot's current position to all nodes."""
-        distances = []
-        robot_x, robot_y = self.current_position
-
-        for node in graph_state.nodes:
-            distance = np.sqrt((node.center_x - robot_x) ** 2 + (node.center_y - robot_y) ** 2)
-            distances.append(distance)
-
-        return np.array(distances, dtype=np.float32)
 
 
 def create_default_robot(robot_id: int, max_capacity: int = 12) -> RobotState:

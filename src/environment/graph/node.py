@@ -111,11 +111,6 @@ class GraphNode(_GraphNodeAliases):
         """Number of robots currently in this region."""
         return len(self.current_robot_ids)
 
-    @property
-    def occupancy_ratio(self) -> float:
-        """How crowded this region is, normalized by assuming ~10 sq meters per robot as comfortable density."""
-        return self.occupancy_count / max(1.0, self.area / 10.0)
-
     def contains_point(self, x: float, y: float) -> bool:
         """Check if a point (x, y) is inside this region's bounds."""
         x_min, y_min, x_max, y_max = self.bounds
@@ -156,21 +151,6 @@ class GraphNode(_GraphNodeAliases):
             return False
         return self.stock_level <= 0
 
-    @property
-    def urgency_level(self) -> int:
-        """Calculate urgency level from time to stockout: 5 (critical) down to 1 (low)."""
-        tts = self.time_to_stockout
-        if tts < 0.5:
-            return 5  # Critical
-        elif tts < 1.0:
-            return 4  # High
-        elif tts < 2.0:
-            return 3  # Medium
-        elif tts < 4.0:
-            return 2  # Low-Medium
-        else:
-            return 1  # Low
-
     def consume_stock(self, time_delta: float, current_rate: Optional[float] = None):
         """Reduce stock level by current_rate (or self.consumption_rate if None) times time_delta hours."""
         rate = current_rate if current_rate is not None else self.consumption_rate
@@ -184,21 +164,6 @@ class GraphNode(_GraphNodeAliases):
     def get_sku_stock(self, sku_id: str) -> float:
         if sku_id in self.sku_inventory:
             return float(self.sku_inventory[sku_id].get("stock", 0.0))
-        return 0.0
-
-    def get_sku_reorder_point(self, sku_id: str) -> float:
-        if sku_id in self.sku_inventory:
-            return float(self.sku_inventory[sku_id].get("reorder", 0.0))
-        return 0.0
-
-    def get_sku_par_level(self, sku_id: str) -> float:
-        if sku_id in self.sku_inventory:
-            return float(self.sku_inventory[sku_id].get("par", 0.0))
-        return 0.0
-
-    def get_sku_max_level(self, sku_id: str) -> float:
-        if sku_id in self.sku_inventory:
-            return float(self.sku_inventory[sku_id].get("max", 0.0))
         return 0.0
 
     def consume_sku(self, sku_id: str, amount: float):
@@ -234,15 +199,6 @@ class GraphNode(_GraphNodeAliases):
                 )
             )
         self.category_inventory = aggregates
-
-    def enable_variable_consumption(self, pattern_id: Optional[str] = None):
-        """Enable variable consumption, using pattern_id (defaults to node_id) to key the consumption system."""
-        self._variable_consumption_enabled = True
-        self._consumption_pattern_id = pattern_id or self.node_id
-
-    def disable_variable_consumption(self):
-        """Disable variable consumption (use fixed rate)."""
-        self._variable_consumption_enabled = False
 
     def get_current_rate(
         self,
