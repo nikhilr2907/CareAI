@@ -228,8 +228,6 @@ class GAPOPolicyNetwork(nn.Module):
             )
 
         if robot_availability_mask is not None:
-            if not robot_availability_mask.any():
-                robot_availability_mask = torch.ones_like(robot_availability_mask, dtype=torch.bool)
             action_logits = action_logits.masked_fill(~robot_availability_mask, float("-inf"))
 
         action_probs = F.softmax(action_logits, dim=-1)
@@ -296,7 +294,7 @@ class GAPOPolicyNetwork(nn.Module):
         num_robots = raw_action_logits.shape[1]
         if robot_masks is not None:
             for mask in robot_masks:
-                if mask is None or not mask.any():
+                if mask is None:
                     mask_list.append(
                         torch.ones(num_robots, dtype=torch.bool, device=actions.device)
                     )
@@ -434,6 +432,9 @@ class GAPOPolicyNetwork(nn.Module):
 
         mask_tensor = None
         if robot_masks is not None and any(mask is not None for mask in robot_masks):
+            # Attention over an all-blocked fleet is NaN, so callers must skip such decisions.
+            if any(mask is not None and not mask.any() for mask in robot_masks):
+                raise ValueError("A robot mask blocks every robot; skip the decision instead")
             mask_tensor = torch.stack(
                 [
                     torch.ones(num_robots, dtype=torch.bool, device=device)
