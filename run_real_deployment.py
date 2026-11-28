@@ -12,6 +12,11 @@ import torch
 
 from src.analytics.realtime_collector import RealtimeAnalyticsCollector
 from src.deployment.robot_backend import ROSBridgeRobotBackend
+from src.environment.state_layout import (
+    QUEUE_FEATURE_NAMES,
+    ROBOT_FEATURE_NAMES,
+    TASK_FEATURE_NAMES,
+)
 from src.multi_agent_ppo.gapo_ppo import GAPOPPO
 from src.utils.decision_logger import DecisionLogger
 from src.utils.deployment_utils import (
@@ -309,13 +314,15 @@ async def main():
             department_embedding_dim=16,
             shift_embedding_dim=4,
             day_type_embedding_dim=4,
-            robot_feat_dim=20,
-            task_feat_dim=15,
-            queue_feat_dim=16,
+            robot_feat_dim=len(ROBOT_FEATURE_NAMES),
+            task_feat_dim=len(TASK_FEATURE_NAMES),
+            queue_feat_dim=len(QUEUE_FEATURE_NAMES),
+            num_categories=len(env.graph_state.category_order or []),
             sku_feat_dim=sku_feat_dim,
             sku_embed_dim=sku_embed_dim,
             hidden_dim=args.hidden_dim,
             num_attention_heads=4,
+            input_encoding=GAPOPPO.checkpoint_input_encoding(args.checkpoint),
             lr=1e-4,  # unused in deployment, required by constructor
             actor_lr=1e-4,
             critic_lr=5e-5,

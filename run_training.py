@@ -7,6 +7,11 @@ import torch
 
 from src.analytics.realtime_collector import RealtimeAnalyticsCollector
 from src.environment.graph.config_loader import list_available_configs
+from src.environment.state_layout import (
+    QUEUE_FEATURE_NAMES,
+    ROBOT_FEATURE_NAMES,
+    TASK_FEATURE_NAMES,
+)
 from src.multi_agent_ppo.gapo_ppo import GAPOPPO, Memory
 from src.utils.decision_logger import DecisionLogger
 from src.utils.evaluation_metrics import append_training_metrics, unfinished_tasks
@@ -264,13 +269,15 @@ def main():
         department_embedding_dim=16,
         shift_embedding_dim=4,
         day_type_embedding_dim=4,
-        robot_feat_dim=20,
-        task_feat_dim=15,
-        queue_feat_dim=16,
+        robot_feat_dim=len(ROBOT_FEATURE_NAMES),
+        task_feat_dim=len(TASK_FEATURE_NAMES),
+        queue_feat_dim=len(QUEUE_FEATURE_NAMES),
+        num_categories=len(env.graph_state.category_order or []),
         sku_feat_dim=sku_feat_dim,
         sku_embed_dim=sku_embed_dim,
         hidden_dim=hidden_dim,
         num_attention_heads=num_attention_heads,
+        input_encoding=GAPOPPO.resolve_input_encoding(args.checkpoint, args.input_encoding),
         lr=lr,
         actor_lr=actor_lr,
         critic_lr=critic_lr,
@@ -428,11 +435,11 @@ def main():
                         state_tensor = ppo._state_dict_to_tensor(state_dict)
                         mask_tensor = torch.tensor(robot_mask, dtype=torch.bool).to(ppo.device)
                         with torch.no_grad():
-                            logprob_t, _, _, _, _, _ = ppo.policy_old.evaluate_actions(
+                            logprob_t = ppo.policy_old.evaluate_actions(
                                 [state_tensor],
                                 torch.tensor([action], dtype=torch.long).to(ppo.device),
                                 [mask_tensor],
-                            )
+                            ).log_probs
                         logprob = logprob_t.item()
                     else:
                         action, logprob, robot_logits, action_entropy = ppo.select_action_no_store(

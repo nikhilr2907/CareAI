@@ -5,6 +5,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, TextIO
 
+from ..environment.state_layout import QUEUE_FEATURE_NAMES
+
 logger = logging.getLogger(__name__)
 
 
@@ -50,22 +52,7 @@ _FIELDS = [
     "is_warmup",
     "used_heuristic",
     # Queue/fleet state at decision time (critic context)
-    "q_num_pending",
-    "q_avg_priority",
-    "q_num_urgent",
-    "q_oldest_age",
-    "q_num_near_deadline",
-    "q_main_pickups",
-    "q_main_dropoffs",
-    "q_overflow_pickups",
-    "q_overflow_dropoffs",
-    "q_avg_free_slots",
-    "q_avg_overflow",
-    "q_time_sin",
-    "q_time_cos",
-    "q_day_norm",
-    "q_fleet_busy_ratio",
-    "q_num_robots",
+    *(f"q_{name}" for name in QUEUE_FEATURE_NAMES),
     "robot_logits",
     # Outcomes (back-filled after task completion)
     "reward",
@@ -101,6 +88,15 @@ class DecisionLogger:
         robot_logits=None,
     ):
         robot = env.robots[action] if 0 <= action < len(env.robots) else None
+        queue_values: list[float | None] = (
+            [None] * len(QUEUE_FEATURE_NAMES)
+            if queue_features is None
+            else [round(float(value), 4) for value in queue_features]
+        )
+        queue_columns = {
+            f"q_{name}": value
+            for name, value in zip(QUEUE_FEATURE_NAMES, queue_values, strict=True)
+        }
 
         stock_level = getattr(
             task,
@@ -186,54 +182,7 @@ class DecisionLogger:
                 "priority_score": round(getattr(task, "learned_score", 0.0), 4),
                 "is_warmup": int(is_warmup),
                 "used_heuristic": int(used_heuristic),
-                "q_num_pending": round(float(queue_features[0]), 4)
-                if queue_features is not None
-                else None,
-                "q_avg_priority": round(float(queue_features[1]), 4)
-                if queue_features is not None
-                else None,
-                "q_num_urgent": round(float(queue_features[2]), 4)
-                if queue_features is not None
-                else None,
-                "q_oldest_age": round(float(queue_features[3]), 4)
-                if queue_features is not None
-                else None,
-                "q_num_near_deadline": round(float(queue_features[4]), 4)
-                if queue_features is not None
-                else None,
-                "q_main_pickups": round(float(queue_features[5]), 4)
-                if queue_features is not None
-                else None,
-                "q_main_dropoffs": round(float(queue_features[6]), 4)
-                if queue_features is not None
-                else None,
-                "q_overflow_pickups": round(float(queue_features[7]), 4)
-                if queue_features is not None
-                else None,
-                "q_overflow_dropoffs": round(float(queue_features[8]), 4)
-                if queue_features is not None
-                else None,
-                "q_avg_free_slots": round(float(queue_features[9]), 4)
-                if queue_features is not None
-                else None,
-                "q_avg_overflow": round(float(queue_features[10]), 4)
-                if queue_features is not None
-                else None,
-                "q_time_sin": round(float(queue_features[11]), 4)
-                if queue_features is not None
-                else None,
-                "q_time_cos": round(float(queue_features[12]), 4)
-                if queue_features is not None
-                else None,
-                "q_day_norm": round(float(queue_features[13]), 4)
-                if queue_features is not None
-                else None,
-                "q_fleet_busy_ratio": round(float(queue_features[14]), 4)
-                if queue_features is not None
-                else None,
-                "q_num_robots": round(float(queue_features[15]), 4)
-                if queue_features is not None
-                else None,
+                **queue_columns,
                 "robot_logits": json.dumps([round(p, 4) for p in robot_logits])
                 if robot_logits is not None
                 else None,

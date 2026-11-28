@@ -7,8 +7,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 
-from .gapo_gnn_encoders import FeatureNormalizer
-from .gapo_policy import GAPOPolicyNetwork
+from ..environment.state_layout import (
+    INTEGER_STATE_KEYS,
+    QUEUE_FEATURE_NAMES,
+    ROBOT_FEATURE_NAMES,
+    TASK_FEATURE_NAMES,
+)
+from ..environment.tasks.task_state import Task
+from .gapo_gnn_encoders import (
+    DEFAULT_INPUT_ENCODING,
+    FeatureNormalizer,
+    InputEncoding,
+    InputExpanderFactory,
+)
+from .gapo_policy import ActionEvaluation, GAPOPolicyNetwork, TaskInputs
 from .task_creation_actor import TaskCreationActor
 
 
@@ -37,25 +49,30 @@ class Memory:
 
 
 class GAPOPPO:
+    INPUT_SCHEMA = "typed-v1"
+
     def __init__(
         self,
+        num_categories: int,
         node_continuous_dim=8,
         num_node_types=4,
         num_departments=10,
         num_shift_periods=4,
         num_day_types=2,
-        edge_feat_dim=21,
+        edge_feat_dim: int = 24,
         node_type_embedding_dim=8,
         department_embedding_dim=16,
         shift_embedding_dim=4,
         day_type_embedding_dim=4,
-        robot_feat_dim=20,
-        task_feat_dim=15,
-        queue_feat_dim=16,
+        robot_feat_dim: int = len(ROBOT_FEATURE_NAMES),
+        task_feat_dim: int = len(TASK_FEATURE_NAMES),
+        queue_feat_dim: int = len(QUEUE_FEATURE_NAMES),
+        category_embedding_dim: int = 8,
         sku_feat_dim=None,
         sku_embed_dim=16,
         hidden_dim=64,
         num_attention_heads=4,
+        input_encoding: InputEncoding = DEFAULT_INPUT_ENCODING,
         lr=0.0003,
         actor_lr: Optional[float] = None,
         critic_lr: Optional[float] = None,
@@ -95,6 +112,7 @@ class GAPOPPO:
         self.ranking_max_pairs_per_group = int(max(1, ranking_max_pairs_per_group))
         self.ranking_min_adv_gap = float(max(0.0, ranking_min_adv_gap))
         self.lambda_ranking = float(lambda_ranking)
+        self.input_encoding = input_encoding
 
         self.policy = GAPOPolicyNetwork(
             node_continuous_dim=node_continuous_dim,
@@ -110,12 +128,15 @@ class GAPOPPO:
             robot_feat_dim=robot_feat_dim,
             task_feat_dim=task_feat_dim,
             queue_feat_dim=queue_feat_dim,
+            num_categories=num_categories,
+            category_embedding_dim=category_embedding_dim,
             sku_feat_dim=sku_feat_dim,
             sku_embed_dim=sku_embed_dim,
             hidden_dim=hidden_dim,
             num_attention_heads=num_attention_heads,
             use_debiasing=use_debiasing,
             lambda_state_delta=lambda_debias,
+            input_encoding=input_encoding,
         ).to(self.device)
 
         # policy_old provides the fixed reference for the PPO probability ratio
@@ -133,11 +154,14 @@ class GAPOPPO:
             robot_feat_dim=robot_feat_dim,
             task_feat_dim=task_feat_dim,
             queue_feat_dim=queue_feat_dim,
+            num_categories=num_categories,
+            category_embedding_dim=category_embedding_dim,
             sku_feat_dim=sku_feat_dim,
             sku_embed_dim=sku_embed_dim,
             hidden_dim=hidden_dim,
             num_attention_heads=num_attention_heads,
             use_debiasing=False,  # Don't need debiasing in old policy
+            input_encoding=input_encoding,
         ).to(self.device)
 
         self.policy_old.load_state_dict(self.policy.state_dict())
@@ -260,15 +284,12 @@ class GAPOPPO:
         if not pending_tasks or len(pending_tasks) <= 1:
             return pending_tasks
 
-        task_features = np.stack([t.get_features(current_time) for t in pending_tasks])
-        task_features_tensor = torch.tensor(task_features, dtype=torch.float32).to(self.device)
+        task_inputs = self.task_inputs(pending_tasks, current_time)
         state_tensor = self._state_dict_to_tensor(state_dict)
 
         with torch.no_grad():
-            graph_embedding, fleet_embedding = self.policy.encode_context(state_tensor)
-            base_scores = self.policy.score_tasks(
-                task_features_tensor, graph_embedding, fleet_embedding
-            )
+            context = self.policy.encode_context(state_tensor)
+            base_scores = self.policy.score_tasks(task_inputs, context)
             if temperature > 0:
                 gumbel_noise = -torch.log(-torch.log(torch.rand_like(base_scores).clamp(min=1e-8)))
                 noisy_scores = base_scores + temperature * gumbel_noise
@@ -287,23 +308,31 @@ class GAPOPPO:
 
         return ranked
 
+    def task_inputs(self, tasks: List[Task], current_time: float) -> TaskInputs:
+        """Stack the typed policy inputs of several tasks onto the policy device."""
+        return TaskInputs(
+            features=torch.tensor(
+                np.stack([t.get_features(current_time) for t in tasks]), dtype=torch.float32
+            ).to(self.device),
+            node_ids=torch.tensor(np.stack([t.get_node_ids() for t in tasks])).to(self.device),
+            category_ids=torch.tensor(
+                [t.get_category_index() for t in tasks], dtype=torch.int64
+            ).to(self.device),
+        )
+
     def compute_ranking_loss(
-        self,
-        memory: "Memory",
-        state_dict_tensors: List[Dict[str, torch.Tensor]],
-        advantages: torch.Tensor,
-        context_cache: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
+        self, memory: "Memory", evaluation: ActionEvaluation, advantages: torch.Tensor
     ) -> torch.Tensor:
         """Compute a margin ranking loss so tasks that led to higher advantages receive higher scores."""
         total_loss = torch.tensor(0.0, device=self.device)
         num_pairs = 0
+        num_samples = min(len(advantages), evaluation.task_vectors.shape[0])
 
         # Prefer same-step groups; fall back to one cross-rollout group when none exist (e.g. single-robot settings).
-        all_indices = list(range(min(len(advantages), len(state_dict_tensors))))
+        all_indices = list(range(num_samples))
         if memory.step_assignment_groups:
             groups = [
-                [idx for idx in g if 0 <= idx < len(advantages) and idx < len(state_dict_tensors)]
-                for g in memory.step_assignment_groups
+                [idx for idx in g if 0 <= idx < num_samples] for g in memory.step_assignment_groups
             ]
             has_same_step_pairs = any(len(g) >= 2 for g in groups)
         else:
@@ -318,22 +347,13 @@ class GAPOPPO:
             if len(group_indices) < 2:
                 continue
 
-            group_scores = []
-            group_advs = []
-            for idx in group_indices:
-                sd = state_dict_tensors[idx]
-                if context_cache is not None and idx in context_cache:
-                    graph_emb, fleet_emb = context_cache[idx]
-                else:
-                    graph_emb, fleet_emb = self.policy.encode_context(sd)
-                score = self.policy.score_tasks(
-                    sd["task_features"].unsqueeze(0), graph_emb, fleet_emb
-                ).squeeze(0)
-                group_scores.append(score)
-                group_advs.append(advantages[idx])
-
-            scores = torch.stack(group_scores, dim=0)
-            advs = torch.stack(group_advs, dim=0)
+            index = torch.tensor(group_indices, dtype=torch.long, device=self.device)
+            scores = self.policy.score_task_vectors(
+                evaluation.task_vectors[index],
+                evaluation.graph_embeddings[index],
+                evaluation.fleet_embeddings[index],
+            )
+            advs = advantages[index]
 
             pair_indices = self._sample_group_pairs(
                 group_size=len(group_indices), max_pairs=self.ranking_max_pairs_per_group
@@ -409,10 +429,9 @@ class GAPOPPO:
                 robot_mask_tensors.append(None)
 
         with torch.no_grad():
-            _, values, _, _, _, _ = self.policy.evaluate_actions(
+            values = self.policy.evaluate_actions(
                 state_dict_tensors, old_actions, robot_mask_tensors
-            )
-            values = values.squeeze(-1)
+            ).values.squeeze(-1)
             next_values, chain_mask = self._bootstrap_values(
                 memory, values, next_state_dict, robot_mask_tensors
             )
@@ -436,17 +455,13 @@ class GAPOPPO:
         self.logger.info(f"  Starting PPO update ({self.K_epochs} epochs)...")
 
         for epoch in range(self.K_epochs):
-            # raw_logits are gradient-connected for de-biasing; embeddings reused by compute_ranking_loss.
-            logprobs, state_values, dist_entropy, raw_logits, graph_emb_batch, fleet_emb_batch = (
-                self.policy.evaluate_actions(state_dict_tensors, old_actions, robot_mask_tensors)
+            # Logits are gradient-connected for de-biasing; context tensors feed compute_ranking_loss.
+            evaluation = self.policy.evaluate_actions(
+                state_dict_tensors, old_actions, robot_mask_tensors
             )
-
-            state_values = state_values.squeeze(-1).clone()
-
-            # Context cache maps memory index → (graph_emb, fleet_emb) to skip redundant GNN passes in ranking loss.
-            context_cache = {
-                i: (graph_emb_batch[i], fleet_emb_batch[i]) for i in range(graph_emb_batch.shape[0])
-            }
+            logprobs = evaluation.log_probs
+            dist_entropy = evaluation.entropies
+            state_values = evaluation.values.squeeze(-1).clone()
 
             ratios = torch.exp(logprobs - old_logprobs.detach())
             clip_fraction = (torch.abs(ratios - 1.0) > self.eps_clip).float().mean()
@@ -461,7 +476,7 @@ class GAPOPPO:
 
             # De-biasing loss — pass live logits so gradients reach GNN encoders
             if self.use_debiasing:
-                fresh_logits_list = list(raw_logits.unbind(0))
+                fresh_logits_list = list(evaluation.logits.unbind(0))
                 debias_loss, debias_breakdown = self.policy.compute_debias_loss(
                     fresh_logits=fresh_logits_list
                 )
@@ -469,10 +484,8 @@ class GAPOPPO:
                 debias_loss = torch.tensor(0.0, device=logprobs.device, dtype=logprobs.dtype)
                 debias_breakdown = {}
 
-            # Ranking loss for task scorer (#6) — uses cached embeddings
-            ranking_loss = self.compute_ranking_loss(
-                memory, state_dict_tensors, advantages, context_cache=context_cache
-            )
+            # Ranking loss for task scorer (#6) reuses this epoch's context tensors
+            ranking_loss = self.compute_ranking_loss(memory, evaluation, advantages)
 
             # Combined loss: actor + critic + entropy + ranking (critic weighted lower to prevent dominance)
             actor_combined = actor_loss + entropy_loss + (self.lambda_ranking * ranking_loss)
@@ -572,11 +585,11 @@ class GAPOPPO:
         explicit = {t: s for t, s in bootstrap_from.items() if s is not None}
         if explicit:
             idx = list(explicit)
-            _, boot_values, _, _, _, _ = self.policy.evaluate_actions(
+            boot_values = self.policy.evaluate_actions(
                 [self._state_dict_to_tensor(s) for s in explicit.values()],
                 torch.zeros(len(idx), dtype=torch.long, device=self.device),
                 [robot_mask_tensors[t] for t in idx],
-            )
+            ).values
             next_values[idx] = boot_values.squeeze(-1)
 
         return next_values, chain_mask
@@ -608,19 +621,20 @@ class GAPOPPO:
         return advantages
 
     def _state_dict_to_tensor(self, state_dict: Dict[str, np.ndarray]) -> Dict[str, torch.Tensor]:
-        """Convert numpy state dict to tensor dict, clamping extreme values."""
+        """Convert a numpy state dict to tensors, rejecting non-finite values instead of masking them."""
         tensor_dict = {}
-        int64_keys = {"node_categorical", "edge_index", "edge_node_indices"}
 
         for key, value in state_dict.items():
-            if isinstance(value, np.ndarray):
-                if key in int64_keys:
-                    tensor_dict[key] = torch.tensor(value, dtype=torch.int64).to(self.device)
-                else:
-                    value = np.nan_to_num(value, nan=0.0, posinf=1e6, neginf=-1e6)
-                    tensor_dict[key] = torch.tensor(value, dtype=torch.float32).to(self.device)
-            else:
+            if not isinstance(value, np.ndarray):
                 tensor_dict[key] = value
+            elif key in INTEGER_STATE_KEYS:
+                tensor_dict[key] = torch.tensor(value, dtype=torch.int64).to(self.device)
+            elif not np.isfinite(value).all():
+                raise ValueError(
+                    f"state key {key!r} has non-finite values; encode them with a flag"
+                )
+            else:
+                tensor_dict[key] = torch.tensor(value, dtype=torch.float32).to(self.device)
 
         return tensor_dict
 
@@ -630,6 +644,8 @@ class GAPOPPO:
         payload = {
             "policy_state_dict": self.policy.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
+            "input_encoding": self.input_encoding,
+            "input_schema": self.INPUT_SCHEMA,
         }
         if self.task_creation_actor is not None:
             payload["task_creation_actor_state_dict"] = self.task_creation_actor.state_dict()
@@ -644,9 +660,15 @@ class GAPOPPO:
         torch.save(payload, filepath)
 
     def load(self, filepath: str, edge_cost_manager: Optional[Any] = None):
-        """Load checkpoint, accepting older policy-only checkpoints."""
+        """Restore components from a checkpoint with the same input schema and encoding."""
         edge_cost_manager = edge_cost_manager or self.edge_cost_manager
         checkpoint = torch.load(filepath, map_location=self.device, weights_only=False)
+        saved_encoding = self._encoding_from_payload(checkpoint)
+        if saved_encoding != self.input_encoding:
+            raise ValueError(
+                f"Checkpoint {filepath} uses input encoding {saved_encoding!r} but this model "
+                f"was built with {self.input_encoding!r}; build it via resolve_input_encoding()"
+            )
         self.policy.load_state_dict(checkpoint["policy_state_dict"])
         self.policy_old.load_state_dict(checkpoint["policy_state_dict"])
         if "optimizer_state_dict" in checkpoint:
@@ -670,6 +692,36 @@ class GAPOPPO:
 
         if edge_cost_manager is not None and "edge_cost_manager_state_dict" in checkpoint:
             edge_cost_manager.load_state_dict(checkpoint["edge_cost_manager_state_dict"])
+
+    @staticmethod
+    def _encoding_from_payload(checkpoint: Dict[str, object]) -> InputEncoding:
+        """Read the input encoding a checkpoint was trained with."""
+        if checkpoint.get("input_schema") != GAPOPPO.INPUT_SCHEMA:
+            raise ValueError(
+                "Checkpoint input schema is incompatible with typed-v1. Retrain the model."
+            )
+        return InputExpanderFactory.parse(checkpoint.get("input_encoding"))
+
+    @staticmethod
+    def checkpoint_input_encoding(filepath: str) -> InputEncoding:
+        """Return the input encoding stored in a checkpoint file."""
+        return GAPOPPO._encoding_from_payload(
+            torch.load(filepath, map_location="cpu", weights_only=False)
+        )
+
+    @staticmethod
+    def resolve_input_encoding(
+        checkpoint: str | None, requested: InputEncoding | None
+    ) -> InputEncoding:
+        """Pick the checkpoint's encoding when loading, else the requested one or the default."""
+        if checkpoint is None:
+            return requested if requested is not None else DEFAULT_INPUT_ENCODING
+        saved = GAPOPPO.checkpoint_input_encoding(checkpoint)
+        if requested is not None and requested != saved:
+            raise ValueError(
+                f"--input-encoding {requested} conflicts with {saved!r} stored in {checkpoint}"
+            )
+        return saved
 
     def get_last_loss_info(self) -> Dict:
         """Get last training loss breakdown."""

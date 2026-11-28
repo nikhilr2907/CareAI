@@ -3,6 +3,7 @@ import random
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from numpy.typing import NDArray
 
 from ..multi_agent_ppo.learned_edge_cost import EdgeCostManager
 from ..multi_agent_ppo.task_creation_actor import TaskCreationActor
@@ -17,6 +18,16 @@ from .graph.node import SKUInventory
 from .graph_helpers import dijkstra_shortest_path
 from .robot.robot_simulator import EdgeTraversalRecord, RobotSimulator
 from .robot.robot_state import RobotState, create_default_robot
+from .state_layout import (
+    DAY_OF_WEEK,
+    MISSING_ID,
+    ROBOT_FEATURE_NAMES,
+    ROBOT_NODE_SLOTS,
+    TASK_FEATURE_NAMES,
+    TASK_NODE_SLOTS,
+    TIME_OF_DAY,
+    TIME_TO_STOCKOUT_H,
+)
 from .tasks.task_generator import (
     DEFAULT_MIN_REPLENISHMENT_DEADLINE_S,
     _compute_sku_rate,
@@ -1068,8 +1079,12 @@ class GAPOTaskAssignmentEnv:
         if self.pending_tasks:
             current_task = self.pending_tasks[0]
             task_features = current_task.get_features(self.current_time)
+            task_node_ids = current_task.get_node_ids()
+            task_category_id = np.array(current_task.get_category_index(), dtype=np.int64)
         else:
-            task_features = np.zeros(15, dtype=np.float32)
+            task_features = np.zeros(len(TASK_FEATURE_NAMES), dtype=np.float32)
+            task_node_ids = np.full(TASK_NODE_SLOTS, MISSING_ID, dtype=np.int64)
+            task_category_id = np.array(MISSING_ID, dtype=np.int64)
 
         try:
             if getattr(self.graph_state, "category_order", None):
@@ -1105,67 +1120,16 @@ class GAPOTaskAssignmentEnv:
 
         edge_index = self._build_edge_index()
 
-        robot_features: list[list[float] | np.ndarray] = []
-        robot_positions: list[list[float]] = []
-
-        for robot in self.robots:
-            if robot.telemetry:
-                heading_sin = float(np.sin(robot.telemetry.heading))
-                heading_cos = float(np.cos(robot.telemetry.heading))
-                max_v = 1.0
-                velocity_ratio = float(robot.telemetry.velocity_ms / max_v) if max_v > 0 else 0.0
-                remaining_path = robot.telemetry.remaining_path or []
-                has_path = (
-                    1.0
-                    if (robot.telemetry.current_edge_index is not None or remaining_path)
-                    else 0.0
-                )
-                target_node = remaining_path[0] if remaining_path else -1
-                is_blocked = 1.0 if (has_path and robot.telemetry.velocity_ms < 0.05) else 0.0
-                feat = [
-                    robot.telemetry.x,
-                    robot.telemetry.y,
-                    robot.telemetry.velocity_ms,
-                    robot.telemetry.battery_level,
-                    float(robot.telemetry.is_moving),
-                    float(
-                        robot.telemetry.current_node_index
-                        if robot.telemetry.current_node_index is not None
-                        else -1
-                    ),
-                    float(
-                        robot.telemetry.current_edge_index
-                        if robot.telemetry.current_edge_index is not None
-                        else -1
-                    ),
-                    robot.telemetry.edge_progress,
-                    robot.telemetry.eta_to_next_node,
-                    float(robot.num_queued_tasks),
-                    float(robot.effective_load),  # effective load: physical + committed pickups
-                    heading_sin,
-                    heading_cos,
-                    velocity_ratio,
-                    float(robot.telemetry.is_available),
-                    float(has_path),
-                    float(len(remaining_path)),
-                    float(target_node),
-                    float(is_blocked),
-                    robot.telemetry.position_confidence,
-                ]
-                robot_features.append(feat)
-                robot_positions.append([robot.telemetry.x, robot.telemetry.y])
-            else:
-                robot_features.append(np.zeros(19))
-                robot_positions.append([0.0, 0.0])
-
-        robot_feature_array = np.array(robot_features, dtype=np.float32)
-        robot_position_array = np.array(robot_positions, dtype=np.float32)
+        robot_feature_array, robot_node_ids, robot_position_array = self._robot_state_arrays()
 
         if self.pending_tasks:
             num_pending = len(self.pending_tasks)
-            avg_priority = float(
-                np.mean([t.get_current_time_to_stockout() for t in self.pending_tasks])
-            )
+            stockouts = [
+                TIME_TO_STOCKOUT_H.encode(t.get_current_time_to_stockout())
+                for t in self.pending_tasks
+            ]
+            mean_time_to_stockout = float(np.mean([value for value, _ in stockouts]))
+            frac_stockout_inf = float(np.mean([is_inf for _, is_inf in stockouts]))
             num_urgent = sum(
                 1 for t in self.pending_tasks if t.get_current_time_to_stockout() < 1.0
             )
@@ -1175,7 +1139,8 @@ class GAPOTaskAssignmentEnv:
             )
         else:
             num_pending = 0
-            avg_priority = 0.0
+            mean_time_to_stockout = 0.0
+            frac_stockout_inf = 0.0
             num_urgent = 0
             oldest_age = 0.0
             num_near_deadline = 0
@@ -1204,12 +1169,8 @@ class GAPOTaskAssignmentEnv:
         avg_free_slots = total_free_slots / max(len(self.robots), 1)
         avg_overflow = total_overflow / max(len(self.robots), 1)
 
-        seconds_in_day = self.current_time % 86400.0
-        day_frac = seconds_in_day / 86400.0
-        time_sin = float(np.sin(2 * np.pi * day_frac))
-        time_cos = float(np.cos(2 * np.pi * day_frac))
-        day_of_week = int(self.current_time // 86400.0) % 7
-        day_norm = day_of_week / 6.0 if 6.0 > 0 else 0.0
+        time_sin, time_cos = TIME_OF_DAY.encode(self.current_time)
+        day_sin, day_cos = DAY_OF_WEEK.encode(self.current_time)
 
         moving_count = sum(1 for r in self.robots if r.telemetry and r.telemetry.is_moving)
         fleet_busy_ratio = moving_count / max(len(self.robots), 1)
@@ -1217,7 +1178,8 @@ class GAPOTaskAssignmentEnv:
         queue_features = np.array(
             [
                 float(num_pending),
-                avg_priority,
+                mean_time_to_stockout,
+                frac_stockout_inf,
                 float(num_urgent),
                 oldest_age,
                 float(num_near_deadline),
@@ -1229,7 +1191,8 @@ class GAPOTaskAssignmentEnv:
                 float(avg_overflow),
                 time_sin,
                 time_cos,
-                day_norm,
+                day_sin,
+                day_cos,
                 float(fleet_busy_ratio),
                 float(len(self.robots)),
             ],
@@ -1245,6 +1208,8 @@ class GAPOTaskAssignmentEnv:
 
         return {
             "task_features": task_features,
+            "task_node_ids": task_node_ids,
+            "task_category_id": task_category_id,
             "node_continuous": node_continuous,
             "node_categorical": node_categorical,
             "node_sku_features": node_sku_features,
@@ -1253,9 +1218,51 @@ class GAPOTaskAssignmentEnv:
             "edge_node_indices": edge_node_indices,
             "edge_index": edge_index,
             "robot_features": robot_feature_array,
+            "robot_node_ids": robot_node_ids,
             "robot_positions": robot_position_array,
             "queue_features": queue_features,
         }
+
+    def _robot_state_arrays(
+        self,
+    ) -> tuple[NDArray[np.float32], NDArray[np.int64], NDArray[np.float32]]:
+        """Build per-robot continuous features, route node ids and proximity-graph positions."""
+        features = np.zeros((len(self.robots), len(ROBOT_FEATURE_NAMES)), dtype=np.float32)
+        node_ids = np.full((len(self.robots), ROBOT_NODE_SLOTS), MISSING_ID, dtype=np.int64)
+        positions = np.zeros((len(self.robots), 2), dtype=np.float32)
+
+        for i, (robot, simulator) in enumerate(zip(self.robots, self.robot_simulators)):
+            telemetry = robot.telemetry
+            if telemetry is None:
+                continue
+            remaining_path = telemetry.remaining_path or []
+            has_path = telemetry.current_edge_index is not None or bool(remaining_path)
+            current_node, target_node = self._robot_route_nodes(robot, simulator)
+            features[i] = [
+                1.0,
+                telemetry.velocity_ms,
+                telemetry.battery_level,
+                float(telemetry.is_moving),
+                float(telemetry.is_on_edge),
+                telemetry.edge_progress,
+                telemetry.eta_to_next_node,
+                float(robot.num_queued_tasks),
+                float(robot.effective_load),
+                float(np.sin(telemetry.heading)),
+                float(np.cos(telemetry.heading)),
+                float(telemetry.is_available),
+                float(has_path),
+                float(len(remaining_path)),
+                float(has_path and telemetry.velocity_ms < 0.05),
+                telemetry.position_confidence,
+            ]
+            node_ids[i] = [
+                MISSING_ID if current_node is None else current_node,
+                MISSING_ID if target_node is None else target_node,
+            ]
+            positions[i] = [telemetry.x, telemetry.y]
+
+        return features, node_ids, positions
 
     def _path_distance_m(self, path: list) -> float:
         """Sum edge distances along a planned path (list of node indices)."""
@@ -1314,20 +1321,7 @@ class GAPOTaskAssignmentEnv:
                 if edge_idx is not None and 0 <= edge_idx < len(self._active_graph.edges):
                     edge = self._active_graph.edges[edge_idx]
                     edge.active_robot_ids.append(robot.robot_id)
-                    current_node = (
-                        simulator.current_node_index
-                        if simulator is not None
-                        else robot.telemetry.current_node_index
-                    )
-                    target_node = (
-                        simulator.current_target_node
-                        if simulator is not None
-                        else (
-                            robot.telemetry.remaining_path[0]
-                            if robot.telemetry.remaining_path
-                            else None
-                        )
-                    )
+                    current_node, target_node = self._robot_route_nodes(robot, simulator)
                     edge.active_robot_progress[robot.robot_id] = (
                         robot.telemetry.edge_progress,
                         current_node,
@@ -1340,6 +1334,18 @@ class GAPOTaskAssignmentEnv:
 
         for edge_idx, edge in enumerate(self._active_graph.edges):
             edge.approaching_robot_count = self._count_approaching_robots(edge_idx)
+
+    def _robot_route_nodes(
+        self, robot: RobotState, simulator: RobotSimulator | None
+    ) -> tuple[int | None, int | None]:
+        """Return the node a robot last left or sits at and the node it is heading to."""
+        if simulator is not None:
+            return simulator.current_node_index, simulator.current_target_node
+        telemetry = robot.telemetry
+        if telemetry is None:
+            return None, None
+        target = telemetry.remaining_path[0] if telemetry.remaining_path else None
+        return telemetry.current_node_index, target
 
     def _find_nearest_node(self, x, y, floor: int | None = None):
         """Nearest node to (x, y), restricted to `floor` when given to avoid cross-floor snaps."""

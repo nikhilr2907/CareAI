@@ -1,19 +1,23 @@
-from typing import Optional, Tuple
+import math
+from collections.abc import Sequence
+from typing import Literal, Optional, Tuple, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import GATConv, SAGEConv
 
+from ..environment.state_layout import MISSING_ID, ROBOT_NODE_SLOTS, TASK_NODE_SLOTS
+
 
 class FeatureNormalizer(nn.Module):
-    """Per-feature standardiser over symlog inputs; stats change only while `collecting`, so PPO ratios stay exact."""
+    """Standardise symlog inputs and compress extremes without saturating finite values."""
 
     mean: torch.Tensor
     var: torch.Tensor
     count: torch.Tensor
 
-    def __init__(self, num_features: int, clip: float = 10.0, eps: float = 1e-4):
+    def __init__(self, num_features: int, clip: float = 10.0, eps: float = 1e-4) -> None:
         super().__init__()
         self.clip = clip
         self.eps = eps
@@ -27,7 +31,9 @@ class FeatureNormalizer(nn.Module):
         x = torch.sign(x) * torch.log1p(x.abs())
         if self.collecting:
             self._update(x.detach().reshape(-1, x.shape[-1]))
-        return ((x - self.mean) / torch.sqrt(self.var + self.eps)).clamp(-self.clip, self.clip)
+        z = (x - self.mean) / torch.sqrt(self.var + self.eps)
+        # Asinh keeps urgent deadlines distinct even far outside the collected distribution.
+        return self.clip * torch.asinh(z / self.clip)
 
     @torch.no_grad()
     def _update(self, batch: torch.Tensor) -> None:
@@ -45,22 +51,106 @@ class FeatureNormalizer(nn.Module):
         self.count.copy_(total)
 
 
+InputEncoding = Literal["standard", "fourier"]
+INPUT_ENCODINGS: tuple[InputEncoding, ...] = ("standard", "fourier")
+DEFAULT_INPUT_ENCODING: InputEncoding = "fourier"
+
+# Octave spacing captures both broad variation and small differences after normalisation.
+FOURIER_FREQUENCIES: tuple[float, ...] = (0.125, 0.25, 0.5, 1.0, 2.0)
+
+# Missing-time flags and task types already have a discrete encoding.
+TASK_PASSTHROUGH_FEATURES: tuple[int, ...] = (3, 6, 7, 8, 9, 10)
+# GAPOEnv._get_state_dict queue vector: time-of-day sin and cos are already periodic.
+QUEUE_PASSTHROUGH_FEATURES: tuple[int, ...] = (12, 13, 14, 15)
+# Robot flags and heading coordinates already have a discrete or cyclic encoding.
+ROBOT_PASSTHROUGH_FEATURES: tuple[int, ...] = (0, 3, 4, 9, 10, 11, 12, 14)
+# Category-aware node features include a consumption_enabled flag.
+NODE_CATEGORY_PASSTHROUGH_FEATURES: tuple[int, ...] = (14,)
+# GraphState.get_edge_features_complete encodes bed presence, mode and congestion as flags.
+EDGE_PASSTHROUGH_FEATURES: tuple[int, ...] = (9, 13, 14, 15, 16, 23)
+
+
+class FourierFeatureEncoder(nn.Module):
+    """Appends fixed multi-frequency sin/cos of standardised continuous features to the features."""
+
+    continuous_index: torch.Tensor
+    angular_frequencies: torch.Tensor
+
+    def __init__(
+        self,
+        num_features: int,
+        passthrough: Sequence[int],
+        frequencies: Sequence[float] = FOURIER_FREQUENCIES,
+    ) -> None:
+        super().__init__()
+        invalid = [i for i in passthrough if not 0 <= i < num_features]
+        if invalid:
+            raise ValueError(f"passthrough indices {invalid} out of range for {num_features}")
+        skipped = set(passthrough)
+        continuous = [i for i in range(num_features) if i not in skipped]
+        # Non-persistent: both are fixed by the constructor, so checkpoints carry no extra keys.
+        self.register_buffer(
+            "continuous_index", torch.tensor(continuous, dtype=torch.long), persistent=False
+        )
+        self.register_buffer(
+            "angular_frequencies",
+            2.0 * math.pi * torch.tensor(frequencies, dtype=torch.float32),
+            persistent=False,
+        )
+        self.output_dim = num_features + 2 * len(continuous) * len(frequencies)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Return [x, sin(2 pi f_k x_c), cos(2 pi f_k x_c)] over continuous features x_c."""
+        phase = x.index_select(-1, self.continuous_index).unsqueeze(-1) * self.angular_frequencies
+        return torch.cat([x, torch.sin(phase).flatten(-2), torch.cos(phase).flatten(-2)], dim=-1)
+
+
+class InputExpanderFactory:
+    """Builds the post-normaliser input expansion for a chosen encoding."""
+
+    @staticmethod
+    def build(
+        encoding: InputEncoding,
+        num_features: int,
+        passthrough: Sequence[int],
+        project_back: bool = False,
+    ) -> tuple[nn.Module, int]:
+        """Build an input expansion and report its width, with optional projection."""
+        InputExpanderFactory.parse(encoding)
+        if encoding == "standard":
+            return nn.Identity(), num_features
+        encoder = FourierFeatureEncoder(num_features, passthrough)
+        if project_back:
+            # Projection keeps the graph layers at their original widths.
+            return nn.Sequential(encoder, nn.Linear(encoder.output_dim, num_features)), num_features
+        return encoder, encoder.output_dim
+
+    @staticmethod
+    def parse(value: object) -> InputEncoding:
+        """Validate an encoding name read from a checkpoint or CLI."""
+        if value not in INPUT_ENCODINGS:
+            raise ValueError(f"Unknown input encoding {value!r}, expected one of {INPUT_ENCODINGS}")
+        return cast(InputEncoding, value)
+
+
 class GraphEncoder(nn.Module):
     def __init__(
         self,
-        node_continuous_dim=8,
-        num_node_types=4,
-        num_departments=10,
-        num_shift_periods=4,
-        num_day_types=2,
-        edge_feat_dim=21,
-        hidden_dim=64,
-        node_type_embedding_dim=8,
-        department_embedding_dim=16,
-        shift_embedding_dim=4,
-        day_type_embedding_dim=4,
-    ):
-        """Initialize the hospital graph encoder with fine-grained categorical embeddings for node type, department, shift, and day type."""
+        node_continuous_dim: int = 8,
+        num_node_types: int = 4,
+        num_departments: int = 10,
+        num_shift_periods: int = 4,
+        num_day_types: int = 2,
+        edge_feat_dim: int = 24,
+        hidden_dim: int = 64,
+        node_type_embedding_dim: int = 8,
+        department_embedding_dim: int = 16,
+        shift_embedding_dim: int = 4,
+        day_type_embedding_dim: int = 4,
+        input_encoding: InputEncoding = DEFAULT_INPUT_ENCODING,
+        node_passthrough: Sequence[int] = (),
+    ) -> None:
+        """Initialise graph layers and categorical embeddings for the hospital layout."""
         super().__init__()
 
         self.hidden_dim = hidden_dim
@@ -71,6 +161,12 @@ class GraphEncoder(nn.Module):
 
         self.node_input_norm = FeatureNormalizer(node_continuous_dim)
         self.edge_input_norm = FeatureNormalizer(edge_feat_dim)
+        self.node_input_expand, _ = InputExpanderFactory.build(
+            input_encoding, node_continuous_dim, node_passthrough, project_back=True
+        )
+        self.edge_input_expand, _ = InputExpanderFactory.build(
+            input_encoding, edge_feat_dim, EDGE_PASSTHROUGH_FEATURES, project_back=True
+        )
 
         self.node_type_embedding = nn.Embedding(num_node_types, node_type_embedding_dim)
         self.department_embedding = nn.Embedding(
@@ -122,9 +218,9 @@ class GraphEncoder(nn.Module):
         edge_node_indices: torch.Tensor,
         edge_index: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Two-pass GNN encoding that augments edges with endpoint node embeddings before refining nodes."""
-        node_continuous = self.node_input_norm(node_continuous)
-        edge_features = self.edge_input_norm(edge_features)
+        """Encode nodes twice, adding their endpoint embeddings to edges between passes."""
+        node_continuous = self.node_input_expand(self.node_input_norm(node_continuous))
+        edge_features = self.edge_input_expand(self.edge_input_norm(edge_features))
 
         node_type_embeds = self.node_type_embedding(node_categorical[:, 0])
 
@@ -188,7 +284,7 @@ class GraphEncoder(nn.Module):
 
         edge_embeddings = self.edge_encoder(augmented_edge_features)
 
-        # Residual-adds mean incoming-edge embeddings so nodes encode corridor traversal costs (unaffected if no incoming edges).
+        # Incoming edge embeddings let nodes reflect corridor traversal costs.
         num_nodes_final = node_embeddings.shape[0]
         edge_to_node = edge_node_indices[:, 1]
         edge_dim = edge_embeddings.shape[1]
@@ -218,171 +314,147 @@ class GraphEncoder(nn.Module):
         return node_embeddings, edge_embeddings, graph_embedding
 
 
+class NodeEmbeddingGather(nn.Module):
+    """Looks up per-sample node embeddings by node id, using a learned vector for missing ids."""
+
+    def __init__(self, hidden_dim: int) -> None:
+        super().__init__()
+        self.missing_embedding = nn.Parameter(torch.zeros(hidden_dim))
+
+    def forward(self, node_embeddings: torch.Tensor, node_ids: torch.Tensor) -> torch.Tensor:
+        """Map [B, N, H] embeddings and [B, ..., K] ids to [B, ..., K * H] concatenated vectors."""
+        batch_size, num_nodes, hidden_dim = node_embeddings.shape
+        flat_ids = node_ids.reshape(batch_size, -1)
+        if bool(((flat_ids < MISSING_ID) | (flat_ids >= num_nodes)).any()):
+            raise IndexError(f"node id out of range for {num_nodes} nodes")
+        present = flat_ids != MISSING_ID
+        index = flat_ids.clamp(min=0).unsqueeze(-1).expand(-1, -1, hidden_dim)
+        gathered = torch.gather(node_embeddings, 1, index)
+        gathered = torch.where(present.unsqueeze(-1), gathered, self.missing_embedding)
+        return gathered.reshape(*node_ids.shape[:-1], node_ids.shape[-1] * hidden_dim)
+
+
+class UnknownSlotEmbedding(nn.Module):
+    """Embeds category ids, routing missing or out-of-range ids to one extra unknown slot."""
+
+    def __init__(self, num_known: int, embedding_dim: int) -> None:
+        super().__init__()
+        self.num_known = num_known
+        self.embedding = nn.Embedding(num_known + 1, embedding_dim)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        """Return embeddings with the last slot standing for any id outside [0, num_known)."""
+        known = (ids >= 0) & (ids < self.num_known)
+        return self.embedding(torch.where(known, ids, torch.full_like(ids, self.num_known)))
+
+
 class RobotFleetEncoder(nn.Module):
     """Encodes the robot fleet using a dynamic proximity graph."""
 
-    def __init__(self, robot_feat_dim=20, hidden_dim=64):
+    def __init__(
+        self,
+        robot_feat_dim: int,
+        hidden_dim: int,
+        input_encoding: InputEncoding = DEFAULT_INPUT_ENCODING,
+    ) -> None:
         super().__init__()
-
         self.hidden_dim = hidden_dim
-
         self.robot_input_norm = FeatureNormalizer(robot_feat_dim)
+        self.robot_input_expand, robot_input_dim = InputExpanderFactory.build(
+            input_encoding, robot_feat_dim, ROBOT_PASSTHROUGH_FEATURES
+        )
+        self.node_gather = NodeEmbeddingGather(hidden_dim)
 
+        input_dim = robot_input_dim + ROBOT_NODE_SLOTS * hidden_dim
         # SAGEConv supports the variable number of robots across episodes
-        self.sage1 = SAGEConv(in_channels=robot_feat_dim, out_channels=hidden_dim, aggr="mean")
-
+        self.sage1 = SAGEConv(in_channels=input_dim, out_channels=hidden_dim, aggr="mean")
         self.sage2 = SAGEConv(in_channels=hidden_dim, out_channels=hidden_dim, aggr="mean")
 
     def forward(
         self,
         robot_features: torch.Tensor,
-        robot_positions: Optional[torch.Tensor] = None,
+        robot_node_ids: torch.Tensor,
+        node_embeddings: torch.Tensor,
+        robot_positions: torch.Tensor,
         proximity_threshold: float = 10.0,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Build a proximity graph from robot positions and encode it with GraphSAGE."""
-        robot_features = self.robot_input_norm(robot_features)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode [B, R, F] robots with their route node embeddings over a proximity graph."""
+        batch_size, num_robots, _ = robot_features.shape
+        robot_inputs = torch.cat(
+            [
+                self.robot_input_expand(self.robot_input_norm(robot_features)),
+                self.node_gather(node_embeddings, robot_node_ids),
+            ],
+            dim=-1,
+        )
+        flat_inputs = robot_inputs.view(batch_size * num_robots, -1)
+        edge_index = self._proximity_edges(robot_positions, proximity_threshold)
 
-        if robot_features.dim() == 3:
-            batch_size, num_robots, feat_dim = robot_features.shape
-            flat_features = robot_features.view(batch_size * num_robots, feat_dim)
+        x = F.relu(self.sage1(flat_inputs, edge_index))
+        robot_embeddings = self.sage2(x, edge_index).view(batch_size, num_robots, self.hidden_dim)
+        return robot_embeddings, robot_embeddings.mean(dim=1)
 
-            if robot_positions is not None:
-                # Vectorized: compute all pairwise distances across the entire batch at once
-                dist_matrix = torch.cdist(robot_positions, robot_positions)
+    def _proximity_edges(self, robot_positions: torch.Tensor, threshold: float) -> torch.Tensor:
+        """Build bidirectional edges between robots closer than threshold, offset per sample."""
+        num_robots = robot_positions.shape[1]
+        dist_matrix = torch.cdist(robot_positions, robot_positions)
+        row, col = torch.triu_indices(num_robots, num_robots, offset=1, device=dist_matrix.device)
+        batch_idx, pair_idx = (dist_matrix[:, row, col] < threshold).nonzero(as_tuple=True)
+        src = row[pair_idx] + batch_idx * num_robots
+        dst = col[pair_idx] + batch_idx * num_robots
+        return torch.stack([torch.cat([src, dst]), torch.cat([dst, src])], dim=0)
 
-                row, col = torch.triu_indices(
-                    num_robots, num_robots, offset=1, device=robot_features.device
-                )
 
-                dists = dist_matrix[:, row, col]
-                mask = dists < proximity_threshold
+class TaskInputEncoder(nn.Module):
+    """Combine continuous task features with category and endpoint embeddings."""
 
-                batch_idx, pair_idx = mask.nonzero(as_tuple=True)
+    def __init__(
+        self,
+        task_feat_dim: int,
+        num_categories: int,
+        category_embedding_dim: int,
+        hidden_dim: int,
+        input_encoding: InputEncoding = DEFAULT_INPUT_ENCODING,
+    ) -> None:
+        super().__init__()
+        self.input_norm = FeatureNormalizer(task_feat_dim)
+        self.input_expand, task_input_dim = InputExpanderFactory.build(
+            input_encoding, task_feat_dim, TASK_PASSTHROUGH_FEATURES
+        )
+        self.category_embedding = UnknownSlotEmbedding(num_categories, category_embedding_dim)
+        self.node_gather = NodeEmbeddingGather(hidden_dim)
+        self.output_dim = task_input_dim + category_embedding_dim + TASK_NODE_SLOTS * hidden_dim
 
-                if batch_idx.numel() > 0:
-                    batch_offsets = batch_idx * num_robots
-                    src_global = row[pair_idx] + batch_offsets
-                    dst_global = col[pair_idx] + batch_offsets
-                    edge_index = torch.stack(
-                        [torch.cat([src_global, dst_global]), torch.cat([dst_global, src_global])],
-                        dim=0,
-                    )
-                else:
-                    edge_index = torch.zeros(2, 0, dtype=torch.long, device=robot_features.device)
-            else:
-                edge_index = torch.zeros(2, 0, dtype=torch.long, device=robot_features.device)
-
-            x = self.sage1(flat_features, edge_index)
-            x = F.relu(x)
-            robot_embeddings = self.sage2(x, edge_index)
-            robot_embeddings = robot_embeddings.view(batch_size, num_robots, self.hidden_dim)
-
-            fleet_embedding = torch.mean(robot_embeddings, dim=1)
-            return robot_embeddings, fleet_embedding
-
-        if robot_positions is not None:
-            edge_index = self._build_proximity_graph(robot_positions, threshold=proximity_threshold)
-        else:
-            edge_index = torch.zeros(2, 0, dtype=torch.long, device=robot_features.device)
-
-        x = self.sage1(robot_features, edge_index)
-        x = F.relu(x)
-        robot_embeddings = self.sage2(x, edge_index)
-
-        fleet_embedding = torch.mean(robot_embeddings, dim=0)
-
-        return robot_embeddings, fleet_embedding
-
-    def _build_proximity_graph(
-        self, positions: torch.Tensor, threshold: float = 10.0
+    def forward(
+        self,
+        task_features: torch.Tensor,
+        task_node_ids: torch.Tensor,
+        task_category_ids: torch.Tensor,
+        node_embeddings: torch.Tensor,
     ) -> torch.Tensor:
-        """Build edges between robots within threshold distance, vectorized via torch.cdist."""
-        num_robots = positions.shape[0]
-
-        dist_matrix = torch.cdist(positions, positions)
-        row, col = torch.triu_indices(num_robots, num_robots, offset=1, device=positions.device)
-
-        mask = dist_matrix[row, col] < threshold
-        src = row[mask]
-        dst = col[mask]
-
-        if src.numel() == 0:
-            return torch.zeros(2, 0, dtype=torch.long, device=positions.device)
-
-        edge_index = torch.stack([torch.cat([src, dst]), torch.cat([dst, src])], dim=0)
-
-        return edge_index
+        """Map [B, F] features, [B, 2] node ids, [B] categories and [B, N, H] nodes to [B, D]."""
+        return torch.cat(
+            [
+                self.input_expand(self.input_norm(task_features)),
+                self.category_embedding(task_category_ids),
+                self.node_gather(node_embeddings, task_node_ids),
+            ],
+            dim=-1,
+        )
 
 
 class TaskEncoder(nn.Module):
-    """Encodes task features into embedding space."""
+    """Encodes typed task vectors into embedding space."""
 
-    def __init__(self, task_feat_dim=15, hidden_dim=64):
+    def __init__(self, task_input_dim: int, hidden_dim: int) -> None:
         super().__init__()
-
         self.encoder = nn.Sequential(
-            nn.Linear(task_feat_dim, hidden_dim),
+            nn.Linear(task_input_dim, hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
         )
 
-    def forward(self, task_features: torch.Tensor) -> torch.Tensor:
-        return self.encoder(task_features)
-
-
-def test_encoders():
-    """Test GNN encoders with dummy data."""
-    print("Testing GAPO GNN Encoders...")
-
-    print("\n1. Hospital Graph Encoder (Two-Pass with Fine-Grained Categorical Embeddings)")
-    hospital_encoder = GraphEncoder(
-        node_continuous_dim=24,
-        num_node_types=4,
-        num_departments=10,
-        num_shift_periods=4,
-        num_day_types=2,
-        edge_feat_dim=21,
-        hidden_dim=64,
-        node_type_embedding_dim=8,
-        department_embedding_dim=16,
-        shift_embedding_dim=4,
-        day_type_embedding_dim=4,
-    )
-
-    node_continuous = torch.randn(10, 24)
-    node_categorical = torch.randint(0, 4, (10, 4))
-    edge_features = torch.randn(20, 21)
-    edge_node_indices = torch.randint(0, 10, (20, 2))
-    edge_index = torch.randint(0, 10, (2, 20))
-
-    node_embeds, edge_embeds, graph_embed = hospital_encoder(
-        node_continuous, node_categorical, edge_features, edge_node_indices, edge_index
-    )
-
-    print(f"  Node embeddings: {node_embeds.shape}")
-    print(f"  Edge embeddings: {edge_embeds.shape}")
-    print(f"  Graph embedding: {graph_embed.shape}")
-    print("  Node input: 24 continuous + 8 node_type + 16 dept + 4 shift + 4 day_type = 56 dims")
-    print("  Edge augmentation: 21 continuous + 64 from + 64 to = 149 dims")
-
-    print("\n2. Robot Fleet Encoder")
-    robot_encoder = RobotFleetEncoder(robot_feat_dim=20, hidden_dim=64)
-
-    robot_features = torch.randn(5, 12)
-    robot_positions = torch.randn(5, 2)
-
-    robot_embeds, fleet_embed = robot_encoder(robot_features, robot_positions)
-
-    print(f"  Robot embeddings: {robot_embeds.shape}")
-    print(f"  Fleet embedding: {fleet_embed.shape}")
-
-    print("\n3. Task Encoder")
-    task_encoder = TaskEncoder(task_feat_dim=15, hidden_dim=64)
-
-    task_features = torch.randn(15)
-    task_embed = task_encoder(task_features)
-
-    print(f"  Task embedding: {task_embed.shape}")
-
-    print("\nAll encoders working!")
+    def forward(self, task_vectors: torch.Tensor) -> torch.Tensor:
+        """Return one embedding per typed task vector."""
+        return self.encoder(task_vectors)

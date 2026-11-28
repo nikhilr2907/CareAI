@@ -10,6 +10,11 @@ import pygame
 import torch
 
 from src.analytics.realtime_collector import RealtimeAnalyticsCollector
+from src.environment.state_layout import (
+    QUEUE_FEATURE_NAMES,
+    ROBOT_FEATURE_NAMES,
+    TASK_FEATURE_NAMES,
+)
 from src.multi_agent_ppo.gapo_ppo import GAPOPPO
 from src.utils.decision_logger import DecisionLogger
 from src.utils.deployment_utils import (
@@ -323,11 +328,13 @@ def main():
             shift_embedding_dim=4,
             day_type_embedding_dim=4,
             edge_feat_dim=edge_feat_dim,
-            robot_feat_dim=20,
-            task_feat_dim=15,
-            queue_feat_dim=16,
+            robot_feat_dim=len(ROBOT_FEATURE_NAMES),
+            task_feat_dim=len(TASK_FEATURE_NAMES),
+            queue_feat_dim=len(QUEUE_FEATURE_NAMES),
+            num_categories=len(env.graph_state.category_order or []),
             sku_feat_dim=sku_feat_dim,
             sku_embed_dim=sku_embed_dim,
+            input_encoding=GAPOPPO.checkpoint_input_encoding(str(checkpoint_path)),
             task_creation_actor=None,
             edge_cost_manager=getattr(env, "edge_cost_manager", None),
             device=device,

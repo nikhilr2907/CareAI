@@ -8,6 +8,11 @@ import torch
 
 from src.analytics.realtime_collector import RealtimeAnalyticsCollector
 from src.deployment.robot_backend import ROSBridgeRobotBackend
+from src.environment.state_layout import (
+    QUEUE_FEATURE_NAMES,
+    ROBOT_FEATURE_NAMES,
+    TASK_FEATURE_NAMES,
+)
 from src.multi_agent_ppo.gapo_ppo import GAPOPPO, Memory
 from src.utils.decision_logger import DecisionLogger
 from src.utils.fleet_event_logger import FleetEventLogger
@@ -26,6 +31,8 @@ from src.utils.training_utils import (
 
 async def main():
     args = parse_args()
+    if args.checkpoint and not Path(args.checkpoint).is_file():
+        raise FileNotFoundError(f"Checkpoint file not found: {args.checkpoint}")
 
     logger, output_dir, _ = setup_logging_and_output(args)
     task_logger = TaskLogger(output_dir / "logs")
@@ -187,6 +194,7 @@ async def main():
     )
     num_shift_periods = 4  # night, morning, afternoon, evening
 
+    checkpoint = args.checkpoint
     ppo = GAPOPPO(
         node_continuous_dim=node_continuous_dim,
         num_node_types=4,
@@ -198,13 +206,15 @@ async def main():
         department_embedding_dim=16,
         shift_embedding_dim=4,
         day_type_embedding_dim=4,
-        robot_feat_dim=20,
-        task_feat_dim=15,
-        queue_feat_dim=16,
+        robot_feat_dim=len(ROBOT_FEATURE_NAMES),
+        task_feat_dim=len(TASK_FEATURE_NAMES),
+        queue_feat_dim=len(QUEUE_FEATURE_NAMES),
+        num_categories=len(env.graph_state.category_order or []),
         sku_feat_dim=sku_feat_dim,
         sku_embed_dim=sku_embed_dim,
         hidden_dim=hidden_dim,
         num_attention_heads=num_attention_heads,
+        input_encoding=GAPOPPO.resolve_input_encoding(checkpoint, args.input_encoding),
         lr=lr,
         actor_lr=actor_lr,
         critic_lr=critic_lr,
@@ -226,8 +236,8 @@ async def main():
     )
 
     # Load checkpoint if provided (fine-tuning from sim-trained weights)
-    if args.checkpoint and Path(args.checkpoint).exists():
-        ppo.load(args.checkpoint, edge_cost_manager=getattr(env, "edge_cost_manager", None))
+    if checkpoint is not None:
+        ppo.load(checkpoint, edge_cost_manager=getattr(env, "edge_cost_manager", None))
         logger.info(f"Loaded checkpoint: {args.checkpoint}")
 
     policy_inspector = PolicyInspector(ppo.policy, device=device)
@@ -280,18 +290,11 @@ async def main():
             for robot in env.robots:
                 all_tasks = robot.task_queue[1:] + robot.overflow_queue
                 if all_tasks:
-                    task_features = np.stack([t.get_features(env.current_time) for t in all_tasks])
-                    task_features_tensor = torch.tensor(task_features, dtype=torch.float32).to(
-                        ppo.device
-                    )
+                    task_inputs = ppo.task_inputs(all_tasks, env.current_time)
                     state_tensor = ppo._state_dict_to_tensor(state_dict)
                     with torch.no_grad():
-                        graph_emb, fleet_emb = ppo.policy_old.encode_context(state_tensor)
-                        scores = (
-                            ppo.policy_old.score_tasks(task_features_tensor, graph_emb, fleet_emb)
-                            .cpu()
-                            .numpy()
-                        )
+                        context = ppo.policy_old.encode_context(state_tensor)
+                        scores = ppo.policy_old.score_tasks(task_inputs, context).cpu().numpy()
                     for task, score in zip(all_tasks, scores):
                         task.learned_score = float(score)
                     robot.resort_queue()
@@ -321,11 +324,11 @@ async def main():
                         state_tensor = ppo._state_dict_to_tensor(state_dict)
                         mask_tensor = torch.tensor(robot_mask, dtype=torch.bool).to(ppo.device)
                         with torch.no_grad():
-                            logprob_t, _, _, _, _, _ = ppo.policy_old.evaluate_actions(
+                            logprob_t = ppo.policy_old.evaluate_actions(
                                 [state_tensor],
                                 torch.tensor([action], dtype=torch.long).to(ppo.device),
                                 [mask_tensor],
-                            )
+                            ).log_probs
                         logprob = logprob_t.item()
                     else:
                         action, logprob, robot_logits, action_entropy = ppo.select_action_no_store(

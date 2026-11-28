@@ -33,6 +33,12 @@ def parse_args(argv=None):
     parser.add_argument("--num-robots", type=int)
     parser.add_argument("--hidden-dim", type=int, default=64)
     parser.add_argument(
+        "--input-encoding",
+        choices=("standard", "fourier"),
+        default=None,
+        help="Input encoding for a fresh model (default: the checkpoint's, else fourier).",
+    )
+    parser.add_argument(
         "--routing-model",
         choices=("checkpoint", "initial"),
         default="checkpoint",
@@ -156,6 +162,8 @@ def train(args):
         sys.argv += ["--num-robots", str(args.num_robots)]
     if args.checkpoint is not None:
         sys.argv += ["--checkpoint", str(args.checkpoint.resolve())]
+    if args.input_encoding is not None:
+        sys.argv += ["--input-encoding", args.input_encoding]
     runpy.run_path(str(ROOT / "run_training.py"), run_name="__main__")
     with (args.output_dir / "logs" / "training_iterations.csv").open(newline="") as stream:
         iterations = list(csv.DictReader(stream))
@@ -194,8 +202,14 @@ def evaluate(args, runtime, on_step=None):
             num_departments=len(env.graph_state.department_order or []) or 10,
             edge_feat_dim=state["edge_features"].shape[1],
             robot_feat_dim=state["robot_features"].shape[1],
+            task_feat_dim=state["task_features"].shape[0],
+            queue_feat_dim=state["queue_features"].shape[0],
+            num_categories=len(env.graph_state.category_order or []),
             sku_feat_dim=sku_dim,
             hidden_dim=args.hidden_dim,
+            input_encoding=GAPOPPO.resolve_input_encoding(
+                str(args.checkpoint), args.input_encoding
+            ),
             use_debiasing=False,
             edge_cost_manager=env.edge_cost_manager if args.routing_model == "checkpoint" else None,
             device=device,

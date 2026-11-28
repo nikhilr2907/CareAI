@@ -236,6 +236,10 @@ class GraphState:
                 else:
                     opposite_dir += 1.0
 
+            # Mode is categorical, so it enters as a one-hot rather than an ordinal float.
+            mode_one_hot = [0.0] * (max(mode_to_id.values()) + 1)
+            mode_one_hot[mode_to_id.get(getattr(edge, "mode", None), 0)] = 1.0
+
             edge_continuous = [
                 edge.distance_m,
                 edge.corridor_width,
@@ -250,7 +254,7 @@ class GraphState:
                 edge.current_weight,  # Dynamic weight (includes congestion)
                 base_cost,  # Base travel time without congestion
                 float(getattr(edge, "floor_delta", 0)),
-                float(mode_to_id.get(getattr(edge, "mode", None), 0)),
+                *mode_one_hot,
                 same_dir,
                 opposite_dir,
                 float(getattr(edge, "approaching_robot_count", 0)),

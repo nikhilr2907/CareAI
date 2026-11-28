@@ -1,0 +1,108 @@
+import math
+from dataclasses import dataclass
+
+MISSING_ID = -1
+
+TASK_FEATURE_NAMES: tuple[str, ...] = (
+    "estimated_duration_s",
+    "age_s",
+    "time_to_deadline_s",
+    "deadline_is_inf",
+    "num_items",
+    "time_to_stockout_h",
+    "stockout_is_inf",
+    "is_replenishment",
+    "is_returns",
+    "is_ad_hoc",
+    "is_emergency",
+    "stock_ratio",
+    "reorder_ratio",
+)
+
+ROBOT_FEATURE_NAMES: tuple[str, ...] = (
+    "has_telemetry",
+    "velocity_ms",
+    "battery_level",
+    "is_moving",
+    "is_on_edge",
+    "edge_progress",
+    "eta_to_next_node_s",
+    "num_queued_tasks",
+    "effective_load",
+    "heading_sin",
+    "heading_cos",
+    "is_available",
+    "has_path",
+    "remaining_path_len",
+    "is_blocked",
+    "position_confidence",
+)
+
+QUEUE_FEATURE_NAMES: tuple[str, ...] = (
+    "num_pending",
+    "mean_time_to_stockout_h",
+    "frac_stockout_inf",
+    "num_urgent",
+    "oldest_age_s",
+    "num_near_deadline",
+    "main_pickups",
+    "main_dropoffs",
+    "overflow_pickups",
+    "overflow_dropoffs",
+    "avg_free_slots",
+    "avg_overflow",
+    "time_sin",
+    "time_cos",
+    "day_sin",
+    "day_cos",
+    "fleet_busy_ratio",
+    "num_robots",
+)
+
+# Pickup node then drop node, gathered from the GNN node embeddings.
+TASK_NODE_SLOTS = 2
+# Current node then target node, gathered from the GNN node embeddings.
+ROBOT_NODE_SLOTS = 2
+
+INTEGER_STATE_KEYS: frozenset[str] = frozenset(
+    {
+        "node_categorical",
+        "edge_index",
+        "edge_node_indices",
+        "task_node_ids",
+        "task_category_id",
+        "robot_node_ids",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CappedFeature:
+    """Encodes an unbounded quantity as a value clipped to the cap plus an is-infinite flag."""
+
+    cap: float
+
+    def encode(self, value: float) -> tuple[float, float]:
+        """Return the clipped value and 1.0 when the raw value was infinite, else 0.0."""
+        if math.isnan(value):
+            raise ValueError("CappedFeature received NaN")
+        return max(-self.cap, min(value, self.cap)), float(math.isinf(value))
+
+
+@dataclass(frozen=True)
+class CyclicFeature:
+    """Encodes a periodic quantity as a point on the unit circle so the period wraps smoothly."""
+
+    period: float
+
+    def encode(self, value: float) -> tuple[float, float]:
+        """Return the sine and cosine of the value's phase within the period."""
+        phase = 2.0 * math.pi * (value % self.period) / self.period
+        return math.sin(phase), math.cos(phase)
+
+
+SECONDS_PER_DAY = 86400.0
+TIME_TO_STOCKOUT_H = CappedFeature(cap=999.0)
+TIME_TO_DEADLINE_S = CappedFeature(cap=7.0 * SECONDS_PER_DAY)
+TIME_OF_DAY = CyclicFeature(period=SECONDS_PER_DAY)
+DAY_OF_WEEK = CyclicFeature(period=7.0 * SECONDS_PER_DAY)

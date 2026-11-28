@@ -1,5 +1,5 @@
 from functools import partial
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -8,33 +8,88 @@ from torch.utils.checkpoint import checkpoint
 
 from .debiasing import ComprehensiveDebiasing
 from .gapo_attention import GAPOAttentionModule
-from .gapo_gnn_encoders import FeatureNormalizer, GraphEncoder, RobotFleetEncoder, TaskEncoder
+from .gapo_gnn_encoders import (
+    DEFAULT_INPUT_ENCODING,
+    NODE_CATEGORY_PASSTHROUGH_FEATURES,
+    QUEUE_PASSTHROUGH_FEATURES,
+    FeatureNormalizer,
+    GraphEncoder,
+    InputEncoding,
+    InputExpanderFactory,
+    RobotFleetEncoder,
+    TaskEncoder,
+    TaskInputEncoder,
+)
+
+StateTensors = Dict[str, torch.Tensor]
+
+
+class TaskInputs(NamedTuple):
+    """Typed inputs for a set of tasks: continuous features, endpoint node ids and category ids."""
+
+    features: torch.Tensor
+    node_ids: torch.Tensor
+    category_ids: torch.Tensor
+
+
+class PolicyContext(NamedTuple):
+    """Graph and fleet encodings of one state, shared by every task scored against it."""
+
+    node_embeddings: torch.Tensor
+    graph_embedding: torch.Tensor
+    fleet_embedding: torch.Tensor
+
+
+class ActionEvaluation(NamedTuple):
+    """Per-sample PPO quantities plus the context tensors reused by the ranking loss."""
+
+    log_probs: torch.Tensor
+    values: torch.Tensor
+    entropies: torch.Tensor
+    logits: torch.Tensor
+    graph_embeddings: torch.Tensor
+    fleet_embeddings: torch.Tensor
+    task_vectors: torch.Tensor
+
+
+class _EncodedBatch(NamedTuple):
+    """Encoder outputs for a batch of states before the attention and critic heads."""
+
+    node_embeddings: torch.Tensor
+    graph_embedding: torch.Tensor
+    robot_embeddings: torch.Tensor
+    fleet_embedding: torch.Tensor
+    task_vectors: torch.Tensor
+    task_embedding: torch.Tensor
 
 
 class GAPOPolicyNetwork(nn.Module):
     def __init__(
         self,
-        node_continuous_dim=8,
-        num_node_types=4,
-        num_departments=10,
-        num_shift_periods=4,
-        num_day_types=2,
-        edge_feat_dim=21,
-        node_type_embedding_dim=8,
-        department_embedding_dim=16,
-        shift_embedding_dim=4,
-        day_type_embedding_dim=4,
-        robot_feat_dim=20,
-        task_feat_dim=15,
-        queue_feat_dim=16,
-        sku_feat_dim=None,
-        sku_embed_dim=16,
-        hidden_dim=64,
-        num_attention_heads=4,
-        use_debiasing=True,
-        lambda_state_delta=0.1,
-        lambda_consistency=0.05,
-    ):
+        node_continuous_dim: int,
+        num_node_types: int,
+        num_departments: int,
+        num_shift_periods: int,
+        num_day_types: int,
+        edge_feat_dim: int,
+        node_type_embedding_dim: int,
+        department_embedding_dim: int,
+        shift_embedding_dim: int,
+        day_type_embedding_dim: int,
+        robot_feat_dim: int,
+        task_feat_dim: int,
+        queue_feat_dim: int,
+        num_categories: int,
+        category_embedding_dim: int = 8,
+        sku_feat_dim: Optional[int] = None,
+        sku_embed_dim: int = 16,
+        hidden_dim: int = 64,
+        num_attention_heads: int = 4,
+        use_debiasing: bool = True,
+        lambda_state_delta: float = 0.1,
+        lambda_consistency: float = 0.05,
+        input_encoding: InputEncoding = DEFAULT_INPUT_ENCODING,
+    ) -> None:
         super().__init__()
 
         self.hidden_dim = hidden_dim
@@ -55,11 +110,17 @@ class GAPOPolicyNetwork(nn.Module):
             department_embedding_dim=department_embedding_dim,
             shift_embedding_dim=shift_embedding_dim,
             day_type_embedding_dim=day_type_embedding_dim,
+            input_encoding=input_encoding,
+            node_passthrough=NODE_CATEGORY_PASSTHROUGH_FEATURES if sku_feat_dim is not None else (),
         )
 
-        self.robot_encoder = RobotFleetEncoder(robot_feat_dim, hidden_dim)
+        self.robot_encoder = RobotFleetEncoder(robot_feat_dim, hidden_dim, input_encoding)
 
-        self.task_encoder = TaskEncoder(task_feat_dim, hidden_dim)
+        self.task_input_encoder = TaskInputEncoder(
+            task_feat_dim, num_categories, category_embedding_dim, hidden_dim, input_encoding
+        )
+        task_input_dim = self.task_input_encoder.output_dim
+        self.task_encoder = TaskEncoder(task_input_dim, hidden_dim)
 
         self.sku_encoder = None
         if sku_feat_dim is not None:
@@ -67,8 +128,8 @@ class GAPOPolicyNetwork(nn.Module):
                 nn.Linear(sku_feat_dim, hidden_dim), nn.ReLU(), nn.Linear(hidden_dim, sku_embed_dim)
             )
 
-        # Scores tasks for queue prioritization using task + graph + fleet context
-        scorer_input_dim = task_feat_dim + hidden_dim * 2
+        # Scores tasks for queue prioritization using typed task vector + graph + fleet context
+        scorer_input_dim = task_input_dim + hidden_dim * 2
         self.task_scorer = nn.Sequential(
             nn.LayerNorm(scorer_input_dim),
             nn.Linear(scorer_input_dim, hidden_dim),
@@ -78,13 +139,15 @@ class GAPOPolicyNetwork(nn.Module):
             nn.Linear(hidden_dim // 2, 1),
         )
 
-        self.task_input_norm = FeatureNormalizer(task_feat_dim)
         self.queue_input_norm = FeatureNormalizer(queue_feat_dim)
+        self.queue_input_expand, queue_input_dim = InputExpanderFactory.build(
+            input_encoding, queue_feat_dim, QUEUE_PASSTHROUGH_FEATURES
+        )
 
         self.attention_module = GAPOAttentionModule(hidden_dim, num_attention_heads, hidden_dim * 2)
 
         self.critic = nn.Sequential(
-            nn.Linear(hidden_dim * 3 + queue_feat_dim, 256),
+            nn.Linear(hidden_dim * 3 + queue_input_dim, 256),
             nn.ReLU(),
             nn.Dropout(0.1),
             nn.Linear(256, 128),
@@ -101,8 +164,8 @@ class GAPOPolicyNetwork(nn.Module):
             self.debiaser = None
 
         # Episode tracking for de-biasing
-        self.episode_actions = []
-        self.episode_task_features = []
+        self.episode_actions: list[int] = []
+        self.episode_task_features: list[torch.Tensor] = []
 
     def _pool_sku_embeddings(self, node_sku_features, node_sku_mask):
         if self.sku_encoder is None or node_sku_features is None:
@@ -129,103 +192,56 @@ class GAPOPolicyNetwork(nn.Module):
 
     def forward(
         self,
-        state_dict: Dict[str, torch.Tensor],
-        return_attention: bool = False,
+        state_dict: StateTensors,
         robot_availability_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[Dict]]:
-        if "node_sku_features" in state_dict and state_dict["node_sku_features"] is not None:
-            sku_mask = state_dict.get("node_sku_mask", None)
-            pooled = self._pool_sku_embeddings(state_dict["node_sku_features"], sku_mask)
-            if pooled is not None:
-                state_dict = dict(state_dict)
-                state_dict["node_continuous"] = torch.cat(
-                    [state_dict["node_continuous"], pooled], dim=-1
-                )
-
-        node_embeddings, edge_embeddings, graph_embedding = self.graph_encoder(
-            state_dict["node_continuous"],
-            state_dict["node_categorical"],
-            state_dict["edge_features"],
-            state_dict["edge_node_indices"],
-            state_dict.get("edge_index", None),
-        )
-
-        robot_embeddings, fleet_embedding = self.robot_encoder(
-            state_dict["robot_features"], state_dict.get("robot_positions", None)
-        )
-
-        task_features_normed = self.task_input_norm(state_dict["task_features"])
-        task_embedding = self.task_encoder(task_features_normed)
-
-        action_logits, attention_info = self.attention_module(
-            task_embedding, robot_embeddings, node_embeddings, robot_availability_mask
-        )
-
-        queue_features_normed = self.queue_input_norm(state_dict["queue_features"])
-        global_state = torch.cat(
-            [graph_embedding, fleet_embedding, task_embedding, queue_features_normed], dim=-1
-        )
-
-        state_value = self.critic(global_state)
-
-        if return_attention:
-            return action_logits, state_value, attention_info
-        else:
-            return action_logits, state_value, None
-
-    def encode_context(
-        self, state_dict: Dict[str, torch.Tensor]
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Encode graph and fleet context for task scoring by running the hospital and robot encoders."""
-        if "node_sku_features" in state_dict and state_dict["node_sku_features"] is not None:
-            sku_mask = state_dict.get("node_sku_mask", None)
-            pooled = self._pool_sku_embeddings(state_dict["node_sku_features"], sku_mask)
-            if pooled is not None:
-                state_dict = dict(state_dict)
-                state_dict["node_continuous"] = torch.cat(
-                    [state_dict["node_continuous"], pooled], dim=-1
-                )
+        """Return robot logits [R] and state value [1] for a single state."""
+        action_logits, state_value, _, _, _ = self._forward_batched(
+            [state_dict], [robot_availability_mask]
+        )
+        return action_logits.squeeze(0), state_value.squeeze(0)
 
-        node_embeddings, _, graph_embedding = self.graph_encoder(
-            state_dict["node_continuous"],
-            state_dict["node_categorical"],
-            state_dict["edge_features"],
-            state_dict["edge_node_indices"],
-            state_dict.get("edge_index", None),
+    def encode_context(self, state_dict: StateTensors) -> PolicyContext:
+        """Encode one state's graph and fleet so its tasks can be scored."""
+        encoded = self._encode([state_dict])
+        return PolicyContext(
+            encoded.node_embeddings[0], encoded.graph_embedding[0], encoded.fleet_embedding[0]
         )
 
-        _, fleet_embedding = self.robot_encoder(
-            state_dict["robot_features"], state_dict.get("robot_positions", None)
+    def score_tasks(self, task_inputs: TaskInputs, context: PolicyContext) -> torch.Tensor:
+        """Score tasks for prioritization against one encoded state."""
+        num_tasks = task_inputs.features.shape[0]
+        task_vectors = self.task_input_encoder(
+            task_inputs.features,
+            task_inputs.node_ids,
+            task_inputs.category_ids,
+            context.node_embeddings.unsqueeze(0).expand(num_tasks, -1, -1),
+        )
+        return self.score_task_vectors(
+            task_vectors,
+            context.graph_embedding.unsqueeze(0).expand(num_tasks, -1),
+            context.fleet_embedding.unsqueeze(0).expand(num_tasks, -1),
         )
 
-        return graph_embedding, fleet_embedding
-
-    def score_tasks(
+    def score_task_vectors(
         self,
-        task_features: torch.Tensor,
-        graph_embedding: torch.Tensor,
-        fleet_embedding: torch.Tensor,
+        task_vectors: torch.Tensor,
+        graph_embeddings: torch.Tensor,
+        fleet_embeddings: torch.Tensor,
     ) -> torch.Tensor:
-        """Score tasks for prioritization using task features plus global graph/fleet context."""
-        num_tasks = task_features.shape[0]
-        task_features_normed = self.task_input_norm(task_features)
-
-        graph_expanded = graph_embedding.unsqueeze(0).expand(num_tasks, -1)
-        fleet_expanded = fleet_embedding.unsqueeze(0).expand(num_tasks, -1)
-
-        scorer_input = torch.cat([task_features_normed, graph_expanded, fleet_expanded], dim=-1)
-        scores = self.task_scorer(scorer_input).squeeze(-1)
-        return scores
+        """Score [T, D] typed task vectors against their [T, H] graph and fleet context."""
+        scorer_input = torch.cat([task_vectors, graph_embeddings, fleet_embeddings], dim=-1)
+        return self.task_scorer(scorer_input).squeeze(-1)
 
     def select_action(
         self,
-        state_dict: Dict[str, torch.Tensor],
+        state_dict: StateTensors,
         robot_availability_mask: Optional[torch.Tensor] = None,
         deterministic: bool = False,
     ) -> Tuple[int, torch.Tensor, List[float], float]:
         """Select an action (sampled or argmax) using the current policy."""
         with torch.no_grad():
-            action_logits, _, _ = self.forward(
+            action_logits, _ = self.forward(
                 state_dict, robot_availability_mask=robot_availability_mask
             )
 
@@ -250,15 +266,15 @@ class GAPOPolicyNetwork(nn.Module):
 
     def evaluate_actions(
         self,
-        state_dicts: List[Dict[str, torch.Tensor]],
+        state_dicts: List[StateTensors],
         actions: torch.Tensor,
         robot_masks: Optional[List[torch.Tensor | None]] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> ActionEvaluation:
         """Bound graph batches while retaining the full PPO objective and sample order."""
         if len(state_dicts) <= self.max_graph_batch_size:
             return self._evaluate_actions_batch(state_dicts, actions, robot_masks)
 
-        chunks = []
+        chunks: list[ActionEvaluation] = []
         for start in range(0, len(state_dicts), self.max_graph_batch_size):
             stop = start + self.max_graph_batch_size
             evaluate_chunk = partial(
@@ -273,31 +289,24 @@ class GAPOPolicyNetwork(nn.Module):
                 result = evaluate_chunk(actions[start:stop])
             chunks.append(result)
 
-        logprobs, values, entropies, logits, graph, fleet = zip(*chunks)
-        return (
-            torch.cat(logprobs),
-            torch.cat(values),
-            torch.cat(entropies),
-            torch.cat(logits),
-            torch.cat(graph),
-            torch.cat(fleet),
-        )
+        return ActionEvaluation(*(torch.cat(parts) for parts in zip(*chunks)))
 
     def _evaluate_actions_batch(
         self,
-        state_dicts: List[Dict[str, torch.Tensor]],
+        state_dicts: List[StateTensors],
         actions: torch.Tensor,
         robot_masks: Optional[List[torch.Tensor | None]] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Evaluate actions (log-probs, value, entropy, raw logits, context embeddings) for a PPO update."""
+    ) -> ActionEvaluation:
+        """Evaluate actions (log-probs, value, entropy, raw logits, context tensors) for a PPO update."""
         batch_size = len(state_dicts)
         device = actions.device
         if batch_size == 0:
             empty = torch.tensor([], device=device)
             empty2d = torch.zeros(0, self.hidden_dim, device=device)
-            return empty, empty, empty, empty, empty2d, empty2d
+            empty_tasks = torch.zeros(0, self.task_input_encoder.output_dim, device=device)
+            return ActionEvaluation(empty, empty, empty, empty, empty2d, empty2d, empty_tasks)
 
-        raw_action_logits, state_values, _, graph_emb_batch, fleet_emb_batch = (
+        raw_action_logits, state_values, graph_emb_batch, fleet_emb_batch, task_vectors = (
             self._forward_batched(state_dicts, robot_masks)
         )
 
@@ -326,63 +335,44 @@ class GAPOPolicyNetwork(nn.Module):
         entropies = -(action_probs * torch.log(action_probs + 1e-8)).sum(dim=-1)
 
         # Raw (pre-mask) logits are returned for de-biasing so gradient flows cleanly.
-        return (
+        return ActionEvaluation(
             log_probs,
             state_values.squeeze(-1),
             entropies,
             raw_action_logits,
             graph_emb_batch,
             fleet_emb_batch,
+            task_vectors,
         )
 
-    def _forward_batched(
-        self,
-        state_dicts: List[Dict[str, torch.Tensor]],
-        robot_masks: Optional[List[torch.Tensor | None]] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[Dict], torch.Tensor, torch.Tensor]:
-        """Batched forward pass for PPO evaluation."""
+    def _stack(self, state_dicts: List[StateTensors], key: str) -> torch.Tensor:
+        """Stack one state key across the batch onto the policy device."""
+        device = next(self.parameters()).device
+        return torch.stack([sd[key] for sd in state_dicts], dim=0).to(device)
+
+    def _encode(self, state_dicts: List[StateTensors]) -> _EncodedBatch:
+        """Run the graph, robot and task encoders over a batch of states."""
         batch_size = len(state_dicts)
         device = next(self.parameters()).device
 
         # Assumes all samples in the batch share the same node/edge/robot counts
         num_nodes = state_dicts[0]["node_continuous"].shape[0]
         num_edges = state_dicts[0]["edge_features"].shape[0]
-        num_robots = state_dicts[0]["robot_features"].shape[0]
 
-        node_continuous = torch.stack([sd["node_continuous"] for sd in state_dicts], dim=0).to(
-            device
-        )
-        node_categorical = torch.stack([sd["node_categorical"] for sd in state_dicts], dim=0).to(
-            device
-        )
-        edge_features = torch.stack([sd["edge_features"] for sd in state_dicts], dim=0).to(device)
-        edge_node_indices = torch.stack([sd["edge_node_indices"] for sd in state_dicts], dim=0).to(
-            device
-        )
-        edge_index = torch.stack([sd["edge_index"] for sd in state_dicts], dim=0).to(device)
-
-        robot_features = torch.stack([sd["robot_features"] for sd in state_dicts], dim=0).to(device)
-        robot_positions = None
-        if "robot_positions" in state_dicts[0]:
-            robot_positions = torch.stack([sd["robot_positions"] for sd in state_dicts], dim=0).to(
-                device
-            )
-
-        task_features = torch.stack([sd["task_features"] for sd in state_dicts], dim=0).to(device)
-        queue_features = torch.stack([sd["queue_features"] for sd in state_dicts], dim=0).to(device)
+        node_continuous = self._stack(state_dicts, "node_continuous")
+        node_categorical = self._stack(state_dicts, "node_categorical")
+        edge_features = self._stack(state_dicts, "edge_features")
+        edge_node_indices = self._stack(state_dicts, "edge_node_indices")
+        edge_index = self._stack(state_dicts, "edge_index")
 
         if (
             "node_sku_features" in state_dicts[0]
             and state_dicts[0]["node_sku_features"] is not None
         ):
-            sku_feats = torch.stack([sd["node_sku_features"] for sd in state_dicts], dim=0).to(
-                device
-            )
+            sku_feats = self._stack(state_dicts, "node_sku_features")
             sku_mask = None
             if state_dicts[0].get("node_sku_mask") is not None:
-                sku_mask = torch.stack([sd["node_sku_mask"] for sd in state_dicts], dim=0).to(
-                    device
-                )
+                sku_mask = self._stack(state_dicts, "node_sku_mask")
             pooled_list = []
             for i in range(batch_size):
                 pooled = self._pool_sku_embeddings(
@@ -428,33 +418,78 @@ class GAPOPolicyNetwork(nn.Module):
         node_embeddings = node_embeddings.view(batch_size, num_nodes, self.hidden_dim)
         graph_embedding = torch.mean(node_embeddings, dim=1)
 
-        # Robot/task encoders apply normalization internally
-        robot_embeddings, fleet_embedding = self.robot_encoder(robot_features, robot_positions)
-        task_features_normed = self.task_input_norm(task_features)
-        task_embedding = self.task_encoder(task_features_normed)
+        # Robot and task encoders read node embeddings at their route and endpoint nodes.
+        robot_embeddings, fleet_embedding = self.robot_encoder(
+            self._stack(state_dicts, "robot_features"),
+            self._stack(state_dicts, "robot_node_ids"),
+            node_embeddings,
+            self._stack(state_dicts, "robot_positions"),
+        )
+        task_vectors = self.task_input_encoder(
+            self._stack(state_dicts, "task_features"),
+            self._stack(state_dicts, "task_node_ids"),
+            self._stack(state_dicts, "task_category_id"),
+            node_embeddings,
+        )
+        task_embedding = self.task_encoder(task_vectors)
 
-        mask_tensor = None
-        if robot_masks is not None:
-            mask_list = []
-            for mask in robot_masks:
-                if mask is None:
-                    mask_list.append(torch.ones(num_robots, dtype=torch.bool, device=device))
-                else:
-                    mask_list.append(mask.to(device))
-            mask_tensor = torch.stack(mask_list, dim=0)
-
-        action_logits, attention_info = self.attention_module(
-            task_embedding, robot_embeddings, node_embeddings, mask_tensor
+        return _EncodedBatch(
+            node_embeddings,
+            graph_embedding,
+            robot_embeddings,
+            fleet_embedding,
+            task_vectors,
+            task_embedding,
         )
 
-        queue_features_normed = self.queue_input_norm(queue_features)
+    def _forward_batched(
+        self,
+        state_dicts: List[StateTensors],
+        robot_masks: Optional[List[torch.Tensor | None]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Batched forward pass returning logits, values, graph, fleet and typed task vectors."""
+        device = next(self.parameters()).device
+        num_robots = state_dicts[0]["robot_features"].shape[0]
+        encoded = self._encode(state_dicts)
+
+        mask_tensor = None
+        if robot_masks is not None and any(mask is not None for mask in robot_masks):
+            mask_tensor = torch.stack(
+                [
+                    torch.ones(num_robots, dtype=torch.bool, device=device)
+                    if mask is None
+                    else mask.to(device)
+                    for mask in robot_masks
+                ],
+                dim=0,
+            )
+
+        action_logits, _ = self.attention_module(
+            encoded.task_embedding, encoded.robot_embeddings, encoded.node_embeddings, mask_tensor
+        )
+
+        queue_features_normed = self.queue_input_expand(
+            self.queue_input_norm(self._stack(state_dicts, "queue_features"))
+        )
         global_state = torch.cat(
-            [graph_embedding, fleet_embedding, task_embedding, queue_features_normed], dim=-1
+            [
+                encoded.graph_embedding,
+                encoded.fleet_embedding,
+                encoded.task_embedding,
+                queue_features_normed,
+            ],
+            dim=-1,
         )
 
         state_value = self.critic(global_state)
 
-        return action_logits, state_value, attention_info, graph_embedding, fleet_embedding
+        return (
+            action_logits,
+            state_value,
+            encoded.graph_embedding,
+            encoded.fleet_embedding,
+            encoded.task_vectors,
+        )
 
     def compute_debias_loss(
         self, fresh_logits: Optional[List[torch.Tensor]] = None

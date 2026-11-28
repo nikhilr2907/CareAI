@@ -82,6 +82,13 @@ def parse_args():
     )
     parser.add_argument("--no-debiasing", action="store_true", help="Disable de-biasing loss")
     parser.add_argument(
+        "--input-encoding",
+        type=str,
+        default=None,
+        choices=["standard", "fourier"],
+        help="Input encoding after normalisation (default: the checkpoint's, else fourier)",
+    )
+    parser.add_argument(
         "--critic-coef", type=float, default=0.5, help="Critic loss coefficient (default: 0.5)"
     )
     parser.add_argument(
@@ -678,17 +685,14 @@ def score_and_resort_robot_queues(env, ppo, state=None) -> None:
 
     state_tensor = ppo._state_dict_to_tensor(state)
     with torch.no_grad():
-        graph_emb, fleet_emb = ppo.policy.encode_context(state_tensor)
+        context = ppo.policy.encode_context(state_tensor)
 
     for robot in env.robots:
         all_tasks = robot.task_queue[1:] + robot.overflow_queue
         if all_tasks:
-            task_features = np.stack([t.get_features(env.current_time) for t in all_tasks])
-            task_features_tensor = torch.tensor(task_features, dtype=torch.float32).to(ppo.device)
+            task_inputs = ppo.task_inputs(all_tasks, env.current_time)
             with torch.no_grad():
-                scores = (
-                    ppo.policy.score_tasks(task_features_tensor, graph_emb, fleet_emb).cpu().numpy()
-                )
+                scores = ppo.policy.score_tasks(task_inputs, context).cpu().numpy()
             for task, score in zip(all_tasks, scores):
                 task.learned_score = float(score)
         robot.resort_queue()

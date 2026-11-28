@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from ..environment.graph_helpers import dijkstra_shortest_path
 from ..environment.tasks.task_generator import DEFAULT_MIN_REPLENISHMENT_DEADLINE_S
 
-# Candidate feature dimension: matches Task.get_features() output (15 dims)
+# Candidate feature dimension of the creation actor's own layout, separate from the policy inputs
 CANDIDATE_FEAT_DIM = 15
 
 # Lightweight state summary dimension fed to both networks
@@ -29,7 +29,7 @@ class CandidateSpec:
     max_stock: float
     rate: float  # Consumption rate (items / hour)
     time_to_stockout: float  # Hours until stockout at current rate
-    features: np.ndarray  # [CANDIDATE_FEAT_DIM] matches Task.get_features()
+    features: np.ndarray  # [CANDIDATE_FEAT_DIM] creation actor candidate layout
 
 
 @dataclass
@@ -159,6 +159,7 @@ def build_candidate_universe(
 ) -> List[CandidateSpec]:
     """Build the eligible SKU candidate universe (stock between reorder and max, consuming, not already queued) from graph_state inventory, subsampled to max_subsample."""
     covered = {(t.to_location_index, t.sku_id) for t in pending_tasks}
+    category_order = graph_state.category_order or []
 
     candidates: List[CandidateSpec] = []
     for node_idx, node in enumerate(graph_state.nodes):
@@ -183,7 +184,10 @@ def build_candidate_universe(
                 tts = stock / rate  # hours
                 room = max_stock - stock
                 num_items = max(1, int(room))
-                cat_id = float(abs(hash(category)) % 100) if category else -1.0
+                # Same index space as task_generator so the policy's category embedding agrees.
+                cat_id = (
+                    float(category_order.index(category)) if category in category_order else -1.0
+                )
                 stock_ratio = stock / max_stock
                 reorder_ratio = reorder / max_stock if max_stock > 0 else 0.0
 

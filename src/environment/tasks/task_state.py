@@ -4,6 +4,8 @@ from typing import List, Optional
 import numpy as np
 from numpy.typing import NDArray
 
+from ..state_layout import MISSING_ID, TIME_TO_DEADLINE_S, TIME_TO_STOCKOUT_H
+
 
 class _TaskExecutionMetrics:
     distance_traveled: float
@@ -105,33 +107,43 @@ class Task(_TaskExecutionMetrics):
         return deadline - current_time
 
     def get_features(self, current_time: float) -> NDArray[np.float32]:
-        """Extract task features for ML model."""
-        age = self.get_age(current_time)
-        time_to_deadline = self.get_time_to_deadline(current_time)
+        """Extract the continuous task features laid out as TASK_FEATURE_NAMES."""
         current_stock = self.get_current_sku_stock_level()
         stock_ratio = (current_stock / self.sku_max_level) if self.sku_max_level > 0 else 0.0
         reorder_ratio = (self.reorder_point / self.sku_max_level) if self.sku_max_level > 0 else 0.0
+        time_to_deadline, deadline_is_inf = TIME_TO_DEADLINE_S.encode(
+            self.get_time_to_deadline(current_time)
+        )
+        time_to_stockout, stockout_is_inf = TIME_TO_STOCKOUT_H.encode(
+            self.get_current_time_to_stockout()
+        )
 
         return np.array(
             [
-                float(self.from_location_index),
-                float(self.to_location_index),
                 self.estimated_duration,
-                age,
+                self.get_age(current_time),
                 time_to_deadline,
-                float(self.queue_position),
+                deadline_is_inf,
                 float(self.num_items),
-                self.get_current_time_to_stockout(),
+                time_to_stockout,
+                stockout_is_inf,
                 float(self.task_type == "replenishment"),
                 float(self.task_type == "returns"),
                 float(self.task_type == "ad_hoc"),
                 float(self.task_type == "emergency"),
-                float(self.category_id),
                 stock_ratio,
                 reorder_ratio,
             ],
             dtype=np.float32,
         )
+
+    def get_node_ids(self) -> NDArray[np.int64]:
+        """Return the pickup and drop node indices for gathering their graph embeddings."""
+        return np.array([self.from_location_index, self.to_location_index], dtype=np.int64)
+
+    def get_category_index(self) -> int:
+        """Return the category index into the graph category order, or MISSING_ID when unknown."""
+        return int(self.category_id) if self.category_id >= 0 else MISSING_ID
 
 
 @dataclass

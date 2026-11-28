@@ -32,7 +32,8 @@ class PolicyInspector:
 
         self.policy.eval()
         with torch.no_grad():
-            graph_emb, fleet_emb = self.policy.encode_context(state_tensor)
+            context = self.policy.encode_context(state_tensor)
+            graph_emb, fleet_emb = context.graph_embedding, context.fleet_embedding
 
             attn_dict = {}
             if hasattr(self.policy, "attention_layers"):
@@ -54,11 +55,12 @@ class PolicyInspector:
 
         self.policy.eval()
         with torch.no_grad():
-            action_dist, value, _, _, _, _ = self.policy.evaluate_actions(
+            evaluation = self.policy.evaluate_actions(
                 [state_tensor],
                 torch.arange(num_robots, dtype=torch.long).to(self.policy.device),
                 [mask_tensor],
             )
+            action_dist, value = evaluation.log_probs, evaluation.values
 
             if hasattr(action_dist, "probs"):
                 probs = action_dist.probs[0].cpu().numpy()
