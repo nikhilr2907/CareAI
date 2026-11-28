@@ -8,10 +8,32 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..environment.graph import edge as edge_module
+from ..environment.state_layout import EDGE_COST_FEATURE_NAMES, feature_indices
 
 # Distance (0) and baseline seconds (14) are excluded from the encoder.
-EDGE_COST_FEATURE_DIM = 15
-EDGE_COST_ENCODER_DIM = 13
+EDGE_COST_FEATURE_DIM = len(EDGE_COST_FEATURE_NAMES)
+(
+    _NUM_ROBOTS,
+    _CLUTTER,
+    _APPROACHING,
+    _IS_LIFT,
+    _EQUIPMENT,
+    _EMERGENCY,
+    _BED,
+    _BASE_TIME,
+) = feature_indices(
+    EDGE_COST_FEATURE_NAMES,
+    (
+        "num_robots_on_edge",
+        "clutter_level",
+        "approaching_robots",
+        "is_lift",
+        "equipment_equivalents",
+        "emergency_active",
+        "has_patient_bed",
+        "base_traversal_time_s",
+    ),
+)
 
 
 class LearnedEdgeCostModel(nn.Module):
@@ -95,30 +117,23 @@ class HeuristicEdgeCostModel:
     """Fallback heuristic model, matching the LearnedEdgeCostModel interface, used before enough data is collected."""
 
     def predict_numpy(self, features_np: np.ndarray, risk_sensitivity: float = 0.0) -> np.ndarray:
-        """Predict traversal cost using simple additive congestion/people/clutter penalties."""
-        num_robots = features_np[:, 2]
-        people_count = features_np[:, 3]
-        clutter = features_np[:, 4]
-        approaching = features_np[:, 5]
+        """Predict traversal cost using simple additive congestion and clutter penalties."""
+        base_time = features_np[:, _BASE_TIME]
 
-        base_time = features_np[:, 14]
-
-        congestion = (num_robots + approaching) * 1.5
-        people_penalty = people_count * 0.5
-        clutter_penalty = clutter * 10.0
-        equipment_penalty = features_np[:, 11] * 1.5
-        bed_penalty = features_np[:, 13] * 6.0
-        emergency_penalty = features_np[:, 12] * base_time * 19.0
+        congestion = (features_np[:, _NUM_ROBOTS] + features_np[:, _APPROACHING]) * 1.5
+        clutter_penalty = features_np[:, _CLUTTER] * 10.0
+        equipment_penalty = features_np[:, _EQUIPMENT] * 1.5
+        bed_penalty = features_np[:, _BED] * 6.0
+        emergency_penalty = features_np[:, _EMERGENCY] * base_time * 19.0
         corridor_cost = (
             base_time
             + congestion
-            + people_penalty
             + clutter_penalty
             + equipment_penalty
             + bed_penalty
             + emergency_penalty
         )
-        return np.where(features_np[:, 9] > 0.5, base_time, corridor_cost)
+        return np.where(features_np[:, _IS_LIFT] > 0.5, base_time, corridor_cost)
 
 
 # Number of recent training losses averaged for monitoring.
@@ -274,7 +289,9 @@ class EdgeCostManager:
         if not state:
             return
         if state.get("feature_dim") != EDGE_COST_FEATURE_DIM:
-            raise ValueError("Incompatible edge-cost checkpoint; retrain with 15-feature baselines")
+            raise ValueError(
+                f"Incompatible edge-cost checkpoint; retrain with {EDGE_COST_FEATURE_DIM} features"
+            )
         self.model.load_state_dict(state["model_state_dict"])
         if "optimizer_state_dict" in state:
             self.trainer.optimizer.load_state_dict(state["optimizer_state_dict"])
@@ -330,7 +347,6 @@ class EdgeCostManager:
                     edge.distance_m,
                     edge.corridor_width,
                     float(len(edge.active_robot_ids)),
-                    float(edge.people_count),
                     edge.clutter_level,
                     float(approaching),
                     float(from_node_occ),
@@ -351,4 +367,6 @@ class EdgeCostManager:
                 ]
             )
 
+        if any(len(row) != EDGE_COST_FEATURE_DIM for row in features):
+            raise ValueError("Edge cost features no longer match EDGE_COST_FEATURE_NAMES")
         return np.array(features, dtype=np.float32)

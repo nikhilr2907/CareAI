@@ -98,7 +98,6 @@ EDGE_FEATURE_NAMES: tuple[str, ...] = (
     "same_direction_robots",
     "opposite_direction_robots",
     "approaching_robots",
-    "people_count",
     "congestion_factor",
     "corridor_capacity",
     "is_congested",
@@ -109,6 +108,25 @@ def feature_indices(names: tuple[str, ...], wanted: tuple[str, ...]) -> tuple[in
     """Return the column positions of the wanted feature names, raising if any is unknown."""
     return tuple(names.index(name) for name in wanted)
 
+
+# Learned edge cost inputs: distance first and the free-flow baseline last bracket the congestion
+# features the model encodes.
+EDGE_COST_FEATURE_NAMES: tuple[str, ...] = (
+    "distance_m",
+    "corridor_width",
+    "num_robots_on_edge",
+    "clutter_level",
+    "approaching_robots",
+    "from_node_occupancy",
+    "to_node_occupancy",
+    "time_of_day",
+    "is_lift",
+    "floor_delta",
+    "equipment_equivalents",
+    "emergency_active",
+    "has_patient_bed",
+    "base_traversal_time_s",
+)
 
 # Per-SKU statistics that follow the category one-hot in each node SKU feature row.
 SKU_STAT_FEATURE_NAMES: tuple[str, ...] = (

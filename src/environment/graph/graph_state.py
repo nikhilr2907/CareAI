@@ -261,7 +261,6 @@ class GraphState:
                 same_dir,
                 opposite_dir,
                 float(getattr(edge, "approaching_robot_count", 0)),
-                float(edge.people_count),
                 float(congestion_factor),
                 float(corridor_capacity),
                 float(is_congested),

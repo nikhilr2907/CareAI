@@ -44,7 +44,6 @@ class GraphEdge:
         default_factory=list
     )  # Robot IDs currently traversing this corridor
     has_patient_bed: bool = False  # True if a bed is currently passing [cite: 421]
-    people_count: int = 0  # Estimated number of people in corridor
     approaching_robot_count: int = 0  # Robots with this edge in their planned path
     active_robot_progress: dict[int, tuple[float, int | None, int | None]] = field(
         default_factory=dict
@@ -86,7 +85,6 @@ class GraphEdge:
         base_cost = self.distance_m / self.max_v_ms
         congestion_penalty = len(self.active_robot_ids) * 1.5
         opposite_dir_penalty = self._count_opposing_robots() * 2.0
-        people_penalty = self.people_count * 0.5
         clutter_penalty = self.clutter_level * 10.0
         equipment_penalty = (
             self.equipment_equivalents() * 1.5 if INCLUDE_EQUIPMENT_EMERGENCY_FEATURES else 0.0
@@ -96,7 +94,6 @@ class GraphEdge:
             base_cost
             + congestion_penalty
             + opposite_dir_penalty
-            + people_penalty
             + clutter_penalty
             + equipment_penalty
             + bed_penalty
@@ -117,15 +114,11 @@ class GraphEdge:
             return min(counts)
         return 0
 
-    def set_people_count(self, count: int) -> None:
-        self.people_count = max(0, int(count))
-
     def set_equipment_count(self, category: str, count: int) -> None:
         if category not in self._EQUIPMENT_SPECS:
             raise ValueError(f"Unknown equipment category: {category}")
         self.equipment_counts[category] = max(0, int(count))
 
-    _PERSON_EQUIVALENCE = 1.8  # a person's disruption to flow vs. one robot
     _BED_WIDTH_M = 1.0  # bed + porter's clearance; eaten out of corridor_width directly
     _BED_EQUIVALENCE = 4.0  # bed + porter vs. one robot -- wide, slow, can't be routed around
     _JAM_DENSITY_PER_M2 = 1.5  # occupant-equivalents per m^2 at which flow stops
@@ -172,11 +165,7 @@ class GraphEdge:
             # Right-of-way: other traffic yields rather than negotiating space.
             return self.max_v_ms * self._MIN_SPEED_FRACTION
 
-        occupant_equivalents = (
-            len(self.active_robot_ids)
-            + self.people_count * self._PERSON_EQUIVALENCE
-            + self.equipment_equivalents()
-        )
+        occupant_equivalents = len(self.active_robot_ids) + self.equipment_equivalents()
         if self.has_patient_bed:
             occupant_equivalents += self._BED_EQUIVALENCE
         speed_fraction = max(

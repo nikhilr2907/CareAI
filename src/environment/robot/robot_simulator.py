@@ -4,6 +4,7 @@ from typing import List, Optional
 import numpy as np
 
 from ..graph import edge as edge_module
+from ..state_layout import EDGE_COST_FEATURE_NAMES
 from .robot_telemetry import RobotTelemetry
 
 
@@ -25,7 +26,6 @@ class EdgeTraversalRecord:
     num_robots_on_edge: int = 0
     same_direction_count: int = 0
     opposite_direction_count: int = 0
-    people_count: int = 0
     clutter_level: float = 0.0
     approaching_robot_count: int = 0
     from_node_occupancy: int = 0
@@ -77,12 +77,12 @@ class EdgeTraversalRecord:
         return float(np.mean(self.velocity_samples)) / self.max_v_ms
 
     def to_feature_vector(self) -> np.ndarray:
-        return np.array(
+        """Return the learned edge cost input row, ordered as EDGE_COST_FEATURE_NAMES."""
+        vector = np.array(
             [
                 self.distance_m,
                 self.corridor_width,
                 self.num_robots_on_edge,
-                self.people_count,
                 self.clutter_level,
                 self.approaching_robot_count,
                 self.from_node_occupancy,
@@ -101,6 +101,9 @@ class EdgeTraversalRecord:
             ],
             dtype=np.float32,
         )
+        if vector.shape != (len(EDGE_COST_FEATURE_NAMES),):
+            raise ValueError("Traversal features no longer match EDGE_COST_FEATURE_NAMES")
+        return vector
 
 
 class RobotSimulator:
@@ -228,7 +231,6 @@ class RobotSimulator:
             num_robots_on_edge=len(edge.active_robot_ids),
             same_direction_count=same_dir,
             opposite_direction_count=opposite_dir,
-            people_count=edge.people_count,
             clutter_level=edge.clutter_level,
             approaching_robot_count=approaching,
             from_node_occupancy=from_node_occ,
