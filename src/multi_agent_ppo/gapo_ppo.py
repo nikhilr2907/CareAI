@@ -79,8 +79,6 @@ class GAPOPPO:
         gamma=0.99,
         K_epochs=4,
         eps_clip=0.2,
-        use_debiasing=True,
-        lambda_debias=0.1,
         lambda_gae=0.95,
         critic_coef: float = 0.5,
         entropy_coef: float = 0.01,
@@ -102,7 +100,6 @@ class GAPOPPO:
         self.eps_clip = eps_clip
         self.K_epochs = K_epochs
         self.lambda_gae = lambda_gae
-        self.use_debiasing = use_debiasing
         self.normalize_returns = normalize_returns
         self.device = torch.device(device)
         self.logger = logger if logger is not None else logging.getLogger(__name__)
@@ -134,8 +131,6 @@ class GAPOPPO:
             sku_embed_dim=sku_embed_dim,
             hidden_dim=hidden_dim,
             num_attention_heads=num_attention_heads,
-            use_debiasing=use_debiasing,
-            lambda_state_delta=lambda_debias,
             input_encoding=input_encoding,
         ).to(self.device)
 
@@ -160,7 +155,6 @@ class GAPOPPO:
             sku_embed_dim=sku_embed_dim,
             hidden_dim=hidden_dim,
             num_attention_heads=num_attention_heads,
-            use_debiasing=False,  # Don't need debiasing in old policy
             input_encoding=input_encoding,
         ).to(self.device)
 
@@ -233,8 +227,6 @@ class GAPOPPO:
         memory.actions.append(action)
         memory.logprobs.append(log_prob.item())
         memory.robot_masks.append(robot_mask)
-
-        self.policy.record_action(action)
 
         return action, action_probs, entropy
 
@@ -415,12 +407,6 @@ class GAPOPPO:
 
         state_dict_tensors = [self._state_dict_to_tensor(sd) for sd in memory.state_dicts]
 
-        # Backfill episode_task_features for de-biasing (not filled during rollout since policy_old is used).
-        if self.use_debiasing:
-            self.policy.episode_task_features = [
-                sd["task_features"].detach() for sd in state_dict_tensors
-            ]
-
         robot_mask_tensors: list[torch.Tensor | None] = []
         for mask in memory.robot_masks:
             if mask is not None:
@@ -455,7 +441,7 @@ class GAPOPPO:
         self.logger.info(f"  Starting PPO update ({self.K_epochs} epochs)...")
 
         for epoch in range(self.K_epochs):
-            # Logits are gradient-connected for de-biasing; context tensors feed compute_ranking_loss.
+            # Reuse the current context tensors for the ranking loss.
             evaluation = self.policy.evaluate_actions(
                 state_dict_tensors, old_actions, robot_mask_tensors
             )
@@ -474,23 +460,13 @@ class GAPOPPO:
             critic_loss = 0.5 * self.MseLoss(state_values, returns)
             entropy_loss = -self.entropy_coef * dist_entropy.mean()
 
-            # De-biasing loss — pass live logits so gradients reach GNN encoders
-            if self.use_debiasing:
-                fresh_logits_list = list(evaluation.logits.unbind(0))
-                debias_loss, debias_breakdown = self.policy.compute_debias_loss(
-                    fresh_logits=fresh_logits_list
-                )
-            else:
-                debias_loss = torch.tensor(0.0, device=logprobs.device, dtype=logprobs.dtype)
-                debias_breakdown = {}
-
             # Ranking loss for task scorer (#6) reuses this epoch's context tensors
             ranking_loss = self.compute_ranking_loss(memory, evaluation, advantages)
 
             # Combined loss: actor + critic + entropy + ranking (critic weighted lower to prevent dominance)
             actor_combined = actor_loss + entropy_loss + (self.lambda_ranking * ranking_loss)
             critic_scaled = self.critic_coef * critic_loss
-            loss = actor_combined + critic_scaled + debias_loss
+            loss = actor_combined + critic_scaled
 
             self.optimizer.zero_grad()
             loss.backward()
@@ -504,7 +480,6 @@ class GAPOPPO:
                 f"Critic={critic_loss.item():.4f} | "
                 f"Entropy={entropy_loss.item():.4f} | "
                 f"Ranking={ranking_loss.item():.4f}"
-                + (f" | Debias={debias_loss.item():.4f}" if self.use_debiasing else "")
             )
 
             if epoch == 0:
@@ -514,14 +489,12 @@ class GAPOPPO:
                     "critic_loss": critic_loss.item(),
                     "entropy_loss": entropy_loss.item(),
                     "ranking_loss": ranking_loss.item(),
-                    "debias_loss": debias_loss.item() if self.use_debiasing else 0.0,
                     "clip_fraction": clip_fraction.item(),
                     "grad_norm": float(grad_norm),
                     # Advantage diagnostics: low adv_std means sparse/no rewards this rollout
                     "adv_std_raw": float(adv_std.item()),
                     "returns_mean": float(returns.mean().item()),
                     "returns_std": float(returns.std().item()),
-                    **debias_breakdown,
                 }
 
         self.logger.info("  PPO update completed.")
@@ -535,8 +508,6 @@ class GAPOPPO:
         self._update_input_stats(state_dict_tensors, old_actions, robot_mask_tensors)
         self.policy_old.load_state_dict(self.policy.state_dict())
         self.policy_old.eval()
-
-        self.policy.reset_episode_tracking()
 
     def _update_input_stats(
         self,

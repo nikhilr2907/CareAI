@@ -66,7 +66,6 @@ async def main():
 
     hidden_dim = args.hidden_dim
     num_attention_heads = 4
-    use_debiasing = False
 
     lr = args.lr
     actor_lr = args.actor_lr if args.actor_lr is not None else lr * 1.2
@@ -74,7 +73,6 @@ async def main():
     gamma = 0.99
     K_epochs = 4
     eps_clip = 0.2
-    lambda_debias = 0.1
     lambda_gae = 0.95
     critic_coef = args.critic_coef
     entropy_coef = args.entropy_coef
@@ -221,8 +219,6 @@ async def main():
         gamma=gamma,
         K_epochs=K_epochs,
         eps_clip=eps_clip,
-        use_debiasing=use_debiasing,
-        lambda_debias=lambda_debias,
         lambda_gae=lambda_gae,
         critic_coef=critic_coef,
         entropy_coef=entropy_coef,
@@ -349,7 +345,6 @@ async def main():
                 memory.actions.append(action)
                 memory.logprobs.append(logprob)
                 memory.robot_masks.append(robot_mask)
-                ppo.policy.record_action(action)
 
                 task.source = "heuristic" if _used_heuristic else "policy"
                 step_memory_indices.append(mem_idx_before)

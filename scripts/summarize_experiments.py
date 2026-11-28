@@ -21,7 +21,6 @@ CONDITIONS = (
     "feature_mode",
     "max_episode_time",
     "stochastic_tasks_per_hour",
-    "domain_randomization",
     "telemetry_noise",
     "movement_failures",
     "eval_steps",

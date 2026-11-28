@@ -50,11 +50,11 @@ def parse_args(argv=None):
     parser.add_argument("--max-episode-time", type=float, default=float("inf"))
     parser.add_argument("--stochastic-tasks-per-hour", type=float, default=0)
     parser.add_argument("--feature-mode", choices=("full", "hidden"), default="full")
-    for setting in ("domain-randomization", "telemetry-noise", "movement-failures"):
+    for setting in ("telemetry-noise", "movement-failures"):
         parser.add_argument(
             f"--{setting}",
             choices=("enabled", "disabled"),
-            default="disabled" if setting == "domain-randomization" else "enabled",
+            default="enabled",
         )
     args = parser.parse_args(argv)
     if (
@@ -118,7 +118,6 @@ def prepare_runtime(args):
         keywords["use_task_creation_actor"] = False
         env, count = original_factory(*positional, **keywords)
         env.seed_exogenous(args.seed)
-        env.congestion_randomizer.enable = args.domain_randomization == "enabled"
         env.telemetry_noise_manager.enable = args.telemetry_noise == "enabled"
         return env, count
 
@@ -210,7 +209,6 @@ def evaluate(args, runtime, on_step=None):
             input_encoding=GAPOPPO.resolve_input_encoding(
                 str(args.checkpoint), args.input_encoding
             ),
-            use_debiasing=False,
             edge_cost_manager=env.edge_cost_manager if args.routing_model == "checkpoint" else None,
             device=device,
         )
@@ -250,7 +248,6 @@ def evaluate(args, runtime, on_step=None):
                 key: getattr(args, key)
                 for key in (
                     "stochastic_tasks_per_hour",
-                    "domain_randomization",
                     "telemetry_noise",
                     "movement_failures",
                 )

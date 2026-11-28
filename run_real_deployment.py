@@ -329,8 +329,6 @@ async def main():
             gamma=0.99,
             K_epochs=4,
             eps_clip=0.2,
-            use_debiasing=False,
-            lambda_debias=0.1,
             lambda_gae=0.95,
             critic_coef=0.5,
             entropy_coef=0.01,

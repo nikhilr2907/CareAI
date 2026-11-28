@@ -104,7 +104,6 @@ def main():
 
     hidden_dim = args.hidden_dim
     num_attention_heads = 4
-    use_debiasing = False  # DISABLED: Debiasing breaks urgency-ordered task allocation
 
     lr = args.lr
     actor_lr = args.actor_lr if args.actor_lr is not None else lr * 1.2
@@ -112,7 +111,6 @@ def main():
     gamma = 0.99  # Discounts future rewards: bounds critic targets, differentiates fast vs slow completions.
     K_epochs = 4
     eps_clip = 0.2
-    lambda_debias = 0.1
     lambda_gae = 0.95
     critic_coef = args.critic_coef
     entropy_coef = args.entropy_coef
@@ -144,13 +142,11 @@ def main():
     logger.info("GAPO TRAINING - Hospital Robot Task Assignment")
     logger.info("=" * 80)
     logger.info(f"Device: {device}")
-    logger.info(f"De-biasing Enabled: {use_debiasing}")
     logger.info(f"Hidden Dimension: {hidden_dim}")
     logger.info(f"Attention Heads: {num_attention_heads}")
     logger.info(f"Learning Rate: {lr}")
     logger.info(f"Actor LR: {actor_lr}")
     logger.info(f"Critic LR: {critic_lr}")
-    logger.info(f"De-bias Lambda: {lambda_debias}")
     logger.info(f"Max Iterations: {max_training_iterations}")
     logger.info(f"Rollout Steps: {rollout_steps}")
     logger.info(f"Save Interval: {save_interval}")
@@ -284,8 +280,6 @@ def main():
         gamma=gamma,
         K_epochs=K_epochs,
         eps_clip=eps_clip,
-        use_debiasing=use_debiasing,
-        lambda_debias=lambda_debias,
         lambda_gae=lambda_gae,
         critic_coef=critic_coef,
         entropy_coef=entropy_coef,
@@ -465,7 +459,6 @@ def main():
                 memory.actions.append(action)
                 memory.logprobs.append(logprob)
                 memory.robot_masks.append(robot_mask)
-                ppo.policy.record_action(action)
 
                 task.source = "heuristic" if _used_heuristic else "policy"
 
@@ -838,19 +831,8 @@ def main():
                 clip_str = f"{clip_val:.4f}" if isinstance(clip_val, (int, float)) else "N/A"
                 grad_str = f"{grad_val:.4f}" if isinstance(grad_val, (int, float)) else "N/A"
                 logger.info(f"  PPO Clip Fraction: {clip_str} | Grad Norm: {grad_str}")
-                if use_debiasing:
-                    logger.info(
-                        f"  De-bias: {loss_info.get('debias_loss', 0):.4f} (delta: {loss_info.get('state_delta', 0):.4f}, cons: {loss_info.get('consistency', 0):.4f})"
-                    )
                 if "entropy_loss" in loss_info:
                     logger.info(f"  Entropy Loss: {loss_info.get('entropy_loss', 0):.4f}")
-                if use_debiasing and "debias_sim_pairs" in loss_info:
-                    logger.info(
-                        f"  Debias Stats: steps={loss_info.get('debias_seq_len', 0)}, "
-                        f"pairs={loss_info.get('debias_sim_pairs', 0)}, "
-                        f"sim_mean={loss_info.get('debias_sim_mean', 0):.4f}, "
-                        f"sim_max={loss_info.get('debias_sim_max', 0):.4f}"
-                    )
                 if "clip_fraction" in loss_info:
                     clip_fraction_history.append(loss_info.get("clip_fraction", 0))
                 if "grad_norm" in loss_info:

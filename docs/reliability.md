@@ -1,38 +1,31 @@
 # Reliability
 
-A policy trained against a perfect simulator will struggle the first time a real sensor drifts or a message arrives late. The reliability layer exists to close that gap by injecting the same imperfections into training that a real robot will produce in the field, so the policy learns to cope with them before it ever meets a real robot.
-
-## Where it sits in the step cycle
+Simulation includes sensor and movement imperfections so the policy sees more than ideal robot state. These effects are distinct from the config's stock consumption and the congestion caused by other traffic.
 
 ```mermaid
 flowchart LR
-    SIM[Robot simulator update] --> NOISE[Telemetry effects manager]
-    NOISE --> STATE[Robot telemetry stored on the robot]
-    STATE --> OBS[Observation built for the policy]
+    SIM[Robot motion] --> NOISE[Telemetry effects]
+    NOISE --> OBS[Policy observation]
 ```
 
-Noise is injected after the simulator moves a robot and before that telemetry is stored or read for the observation. Training and simulated deployment therefore both see the same degraded signal, never a clean one.
+## Telemetry
 
-## What is implemented today
+`TelemetryEffectsManager`, in `src/reliability/telemetry_effects.py`, perturbs reported position, heading and velocity. On the hospital branch, each robot has drift rates and a smaller accumulated random component. Arrival at a known node resynchronises drift and restores position confidence. While travelling, confidence decays with time since the last landmark.
 
-`TelemetryEffectsManager`, in `src/reliability/telemetry_effects.py`, applies four effects to every robot's telemetry on every step.
+Reported velocity can drop to zero or receive measurement noise. The manager clips coordinates to graph bounds and clears out-of-range node and edge indices. These changes affect observations. Movement faults in the simulator affect actual progress.
 
-Position drifts, modelling dead reckoning error that grows with time since the robot's last reset, at roughly 0.075 metres of standard deviation per minute elapsed.
+The ILC branch uses a simpler telemetry model with drift scaled by elapsed time and no position-confidence feature. Its robot observation therefore has one fewer column.
 
-Velocity drops out around one time in four, standing in for a command that silently failed to execute, then is reported as zero rather than left missing, since the observation has no slot for a missing value.
+## Hospital simulation effects
 
-Heading drifts, modelling IMU error that grows with elapsed time in the same way as position.
+`RobotSimulator` can temporarily stick or slip. Congestion and headway constraints also limit motion. The environment can route a low-battery robot to charge and schedule manual rescue after its battery is exhausted.
 
-Node and edge indices are checked against the current graph, and any index outside range is cleared rather than passed on, since a stale index that happens to look valid is worse than an honest unknown.
+`EquipmentTrafficManager` models equipment entering and leaving corridors. `EmergencyEventManager` creates temporary emergency traffic. Their event streams can be seeded independently for evaluation.
 
-This is always on today. There is no configuration flag yet to disable it for a clean baseline run, so a change here affects every training run immediately.
+The hospital experiment runner provides `--telemetry-noise disabled` and `--movement-failures disabled` for controlled comparisons. Normal training and simulated deployment enable these effects by default.
 
-## What is planned next
+## Real robots
 
-Two further phases are planned but not yet built.
+`GAPOTaskAssignmentEnvReal` reads telemetry from the robot backend rather than applying simulated telemetry noise or motion. It receives task completion and failure events through the ROS bridge.
 
-A robustness phase would add occasional movement failures such as a stuck robot or wheel slip, automatic replanning when a robot stops making progress, and a confidence check before a task is assigned so the policy does not act on a position it should not yet trust.
-
-A degradation phase would add network effects such as latency and packet loss, a physics based battery model, and a recovery path for a robot that drops off the network and reconnects later with a stale position.
-
-Both build on the same pattern as the phase above, a manager that sits between the simulator and the observation and can be swapped out for the real backend without the policy or training loop changing at all.
+Real traversal recording is currently unimplemented. The noise model and simulator battery constants are assumptions that still need hardware calibration. See [ROS bridge](ros-bridge.md) for the connection and message contract.

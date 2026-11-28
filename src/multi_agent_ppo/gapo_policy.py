@@ -6,7 +6,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .debiasing import ComprehensiveDebiasing
 from .gapo_attention import GAPOAttentionModule
 from .gapo_gnn_encoders import (
     DEFAULT_INPUT_ENCODING,
@@ -46,7 +45,6 @@ class ActionEvaluation(NamedTuple):
     log_probs: torch.Tensor
     values: torch.Tensor
     entropies: torch.Tensor
-    logits: torch.Tensor
     graph_embeddings: torch.Tensor
     fleet_embeddings: torch.Tensor
     task_vectors: torch.Tensor
@@ -85,15 +83,11 @@ class GAPOPolicyNetwork(nn.Module):
         sku_embed_dim: int = 16,
         hidden_dim: int = 64,
         num_attention_heads: int = 4,
-        use_debiasing: bool = True,
-        lambda_state_delta: float = 0.1,
-        lambda_consistency: float = 0.05,
         input_encoding: InputEncoding = DEFAULT_INPUT_ENCODING,
     ) -> None:
         super().__init__()
 
         self.hidden_dim = hidden_dim
-        self.use_debiasing = use_debiasing
         self.sku_embed_dim = sku_embed_dim
         self.sku_feat_dim = sku_feat_dim
         self.max_graph_batch_size = 32
@@ -154,18 +148,6 @@ class GAPOPolicyNetwork(nn.Module):
             nn.ReLU(),
             nn.Linear(128, 1),
         )
-
-        self.debiaser: ComprehensiveDebiasing | None
-        if use_debiasing:
-            self.debiaser = ComprehensiveDebiasing(
-                lambda_state_delta=lambda_state_delta, lambda_consistency=lambda_consistency
-            )
-        else:
-            self.debiaser = None
-
-        # Episode tracking for de-biasing
-        self.episode_actions: list[int] = []
-        self.episode_task_features: list[torch.Tensor] = []
 
     def _pool_sku_embeddings(self, node_sku_features, node_sku_mask):
         if self.sku_encoder is None or node_sku_features is None:
@@ -297,14 +279,14 @@ class GAPOPolicyNetwork(nn.Module):
         actions: torch.Tensor,
         robot_masks: Optional[List[torch.Tensor | None]] = None,
     ) -> ActionEvaluation:
-        """Evaluate actions (log-probs, value, entropy, raw logits, context tensors) for a PPO update."""
+        """Evaluate action probabilities, values, entropy and ranking context for PPO."""
         batch_size = len(state_dicts)
         device = actions.device
         if batch_size == 0:
             empty = torch.tensor([], device=device)
             empty2d = torch.zeros(0, self.hidden_dim, device=device)
             empty_tasks = torch.zeros(0, self.task_input_encoder.output_dim, device=device)
-            return ActionEvaluation(empty, empty, empty, empty, empty2d, empty2d, empty_tasks)
+            return ActionEvaluation(empty, empty, empty, empty2d, empty2d, empty_tasks)
 
         raw_action_logits, state_values, graph_emb_batch, fleet_emb_batch, task_vectors = (
             self._forward_batched(state_dicts, robot_masks)
@@ -334,12 +316,10 @@ class GAPOPolicyNetwork(nn.Module):
 
         entropies = -(action_probs * torch.log(action_probs + 1e-8)).sum(dim=-1)
 
-        # Raw (pre-mask) logits are returned for de-biasing so gradient flows cleanly.
         return ActionEvaluation(
             log_probs,
             state_values.squeeze(-1),
             entropies,
-            raw_action_logits,
             graph_emb_batch,
             fleet_emb_batch,
             task_vectors,
@@ -490,41 +470,3 @@ class GAPOPolicyNetwork(nn.Module):
             encoded.fleet_embedding,
             encoded.task_vectors,
         )
-
-    def compute_debias_loss(
-        self, fresh_logits: Optional[List[torch.Tensor]] = None
-    ) -> Tuple[torch.Tensor, Dict]:
-        """Compute de-biasing loss from the current episode."""
-        logits_to_use = fresh_logits
-        if self.debiaser is None or logits_to_use is None or len(logits_to_use) < 2:
-            return torch.tensor(0.0), {}
-
-        # Cap sequence length to avoid O(T^2) memory/time blowup in debiasing similarity computation.
-        _MAX_DEBIAS_SEQ = 256
-        task_features = self.episode_task_features
-        if len(logits_to_use) > _MAX_DEBIAS_SEQ:
-            # Take a uniform stride subsample so the full rollout is represented
-            step = len(logits_to_use) // _MAX_DEBIAS_SEQ
-            indices = list(range(0, len(logits_to_use), step))[:_MAX_DEBIAS_SEQ]
-            logits_to_use = [logits_to_use[i] for i in indices]
-            if task_features and len(task_features) > _MAX_DEBIAS_SEQ:
-                task_features = [task_features[i] for i in indices]
-
-        debias_loss, breakdown = self.debiaser.compute_total_debias_loss(
-            state_sequence=task_features,  # task features as state proxy
-            action_sequence=self.episode_actions,
-            action_logits_sequence=logits_to_use,
-            task_features_sequence=task_features,
-        )
-
-        return debias_loss, breakdown
-
-    def reset_episode_tracking(self):
-        """Reset episode tracking for de-biasing."""
-        self.episode_actions = []
-        self.episode_task_features = []
-
-    def record_action(self, action: int):
-        """Record action for de-biasing."""
-        if self.training and self.use_debiasing:
-            self.episode_actions.append(action)

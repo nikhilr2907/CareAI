@@ -29,7 +29,6 @@ common=(--device "${DEVICE:-cpu}" --cpu-threads "${CPU_THREADS:-1}" --hidden-dim
     --max-episode-time "${MAX_EPISODE_TIME:-inf}"
     --stochastic-tasks-per-hour "${STOCHASTIC_TASKS_PER_HOUR:-0}"
     --feature-mode "${FEATURE_MODE:-full}"
-    --domain-randomization "${DOMAIN_RANDOMIZATION:-disabled}"
     --telemetry-noise "${TELEMETRY_NOISE:-enabled}"
     --movement-failures "${MOVEMENT_FAILURES:-enabled}")
 case "$DISABLE_OPTIONAL_TRANSFORMERS" in

@@ -1,36 +1,42 @@
 # Environments
 
-This codebase supports two layouts on separate branches. Both run the same learning and environment code. They differ only in the layout and demand layer, meaning the config format and loader, the graph and task features, the demand model, and a handful of layout specific rewards.
+CareRobotics models a hospital on `main` and the ILC pilot site on `pilot_trial`. Each branch has its own config loader, graph features and demand model. Shared policy and training changes are mirrored across the two worktrees.
 
 | | Hospital (`main`) | ILC pilot (`pilot_trial`) |
 | --- | --- | --- |
-| Config | `configs/revised_hospital_config_v3.json` | `configs/ilc_pilot_v1_care_robotics.json` |
-| Layout | 12 nodes, 3 storage and 9 recovery wards | 3 nodes, 1 storage and 2 shelves |
-| Stock | 132 SKUs, 81 to 132 per node | 4 SKUs |
-| Robots | 5 by default, capacity 12 | 1, capacity 2 |
-| Demand per SKU | Daily mean times intraday profile times weekday times served beds times department multiplier | Daily mean times school period profile times weekday times node foot traffic |
-| Task types | Replenishment, ad hoc, returns, emergency | Replenishment |
-| Task features | 15, including task type flags | 10 |
-| Layout specific rewards | Robot collision tracking, pickup load bonus, ad hoc delivery bonus | Restock before break bonus, movement during break penalty |
+| Example config | `configs/revised_hospital_config_v3.json` | `configs/ilc_pilot_v1_care_robotics.json` |
+| Example layout | 12 nodes, 3 storage and 9 recovery wards | 3 nodes, 1 storage and 2 shelves |
+| Example stock | 132 SKUs | 4 SKUs |
+| Example fleet | 5 robots, capacity 12 | 1 robot, capacity 2 |
+| Demand | Intraday profile, weekday, served beds and department multipliers | School periods, weekdays and node foot traffic |
+| Task types | Replenishment, ad hoc, returns and emergency | Replenishment |
+| Continuous task values and flags | 13 columns | 13 columns |
+| Robot values and flags | 16 columns | 15 columns |
+| Queue summary | 18 columns | 18 columns |
+| Edge values and flags | 24 columns, including one-hot travel mode | 16 columns |
 
-Shared by both layouts are the GAPO policy and PPO trainer, attention and debiasing, the learned edge cost model, the task creation actor, charging at hub or storage nodes, the loggers and analytics, and telemetry noise.
+Task endpoint ids, robot route node ids and category ids are separate integer arrays. Both layouts use cyclic time-of-day and day-of-week inputs. See [Core interface](core-interface.md) for the observation contract and input encodings.
 
-## The config file
+## Hospital configs
 
-`revised_hospital_config_v3.json` is the default hospital config, at format version 3.0. It provides four sections.
+The hospital loader accepts the v3 format used by `revised_hospital_config_v3.json` and the smaller `small_demo_hospital.json`.
 
-`nodes` lists operational locations, each carrying its served bed count and department tags.
+- `nodes` describes operational locations, served beds and departments.
+- `shelves` defines per-SKU stock, par and reorder levels.
+- `item_database` supplies SKU demand models.
+- `metadata.demand_profiles` supplies department and category demand multipliers.
 
-`shelves` lists per SKU bins, each with a par level and a reorder level.
+The fleet comes from `metadata.num_robots` and `metadata.robot_max_capacity`. The loader also supports older hospital formats, whose demand metadata may be less complete.
 
-`item_database` gives a consumption model per SKU, made of a daily mean, an intraday profile and weekday multipliers.
+## ILC configs
 
-`metadata.demand_profiles` gives department category demand multipliers.
+The pilot loader accepts ILC configs such as `ilc_pilot_v1_care_robotics.json`. It rejects hospital configs.
 
-`metadata.num_robots` and `metadata.robot_max_capacity` set the fleet size. When absent, the environment defaults to 5 robots with capacity 12.
+- `school_schedule` defines operating days, periods and breaks.
+- `sku_database` supplies daily demand and period profiles.
+- Each node's `foot_traffic_weight` scales its demand.
+- `metadata.num_robots` and `metadata.robot_max_capacity` define the fleet.
 
-Older hospital config formats still load, but carry no per SKU demand model, so they produce little or no consumption.
+ILC demand can be sparse. A short smoke run on its normal starting inventory may finish without an assignment or PPO update.
 
-## Next step
-
-Continue with [Core interface](core-interface.md) for how the environment turns a config into an observation and a reward each step.
+The policy, task creation actor, task scorer, learned edge costs, charging and logging are used in both layouts. Additional hospital simulation effects are described in [Reliability](reliability.md).

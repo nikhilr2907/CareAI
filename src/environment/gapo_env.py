@@ -7,7 +7,6 @@ from numpy.typing import NDArray
 
 from ..multi_agent_ppo.learned_edge_cost import EdgeCostManager
 from ..multi_agent_ppo.task_creation_actor import TaskCreationActor
-from ..reliability.domain_randomization import CongestionRandomizer
 from ..reliability.emergency_events import EmergencyEventManager
 from ..reliability.equipment_traffic import EquipmentTrafficManager
 from ..reliability.telemetry_effects import TelemetryEffectsManager
@@ -136,7 +135,6 @@ class GAPOTaskAssignmentEnv:
         self.episode_break_stockouts = 0
 
         self.telemetry_noise_manager = TelemetryEffectsManager(enable=True, graph_bounds=None)
-        self.congestion_randomizer = CongestionRandomizer(enable=True)
         self.emergency_event_manager = EmergencyEventManager(enable=True)
         self.equipment_traffic_manager = EquipmentTrafficManager(enable=True)
         self.robot_reset_times: list[float] = []
@@ -183,13 +181,6 @@ class GAPOTaskAssignmentEnv:
                 schedule.get("proactive_restock_lead_time_s", self.proactive_restock_lead_time_s)
             )
         self.episode_break_stockouts = 0
-
-        if self.current_time > 0:
-            success = len(self.completed_tasks) / max(
-                1, len(self.completed_tasks) + self.episode_stockouts
-            )
-            self.congestion_randomizer.record_episode_success(success)
-        self.congestion_randomizer.sample_and_apply(self._active_graph)
 
         self.robots = []
         self.robot_simulators = []
@@ -1617,7 +1608,6 @@ class GAPOTaskAssignmentEnv:
         self.emergency_event_manager.rng = random.Random(seed + 1)
         self.equipment_traffic_manager.rng = random.Random(seed + 2)
         self.telemetry_noise_manager.rng = np.random.RandomState(seed + 3)
-        self.congestion_randomizer.rng = random.Random(seed + 4)
 
     def bring_robot_online(self, robot_id: int):
         self._offline_robots.discard(robot_id)

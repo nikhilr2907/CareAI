@@ -80,7 +80,6 @@ def parse_args():
     parser.add_argument(
         "--hidden-dim", type=int, default=64, help="Hidden dimension for GNN (default: 64)"
     )
-    parser.add_argument("--no-debiasing", action="store_true", help="Disable de-biasing loss")
     parser.add_argument(
         "--input-encoding",
         type=str,
