@@ -1254,11 +1254,17 @@ class GAPOTaskAssignmentEnv:
         if not path or len(path) < 2:
             return 0.0
         nodes = self._active_graph.nodes
-        edge_lookup = {(e.from_node, e.to_node): e.distance_m for e in self._active_graph.edges}
+        # Paths use edges in either direction, so both orientations are looked up.
+        edge_lookup: dict[tuple[str, str], float] = {}
+        for e in self._active_graph.edges:
+            edge_lookup[(e.from_node, e.to_node)] = e.distance_m
+            edge_lookup[(e.to_node, e.from_node)] = e.distance_m
         total = 0.0
         for from_idx, to_idx in zip(path, path[1:]):
             key = (nodes[from_idx].node_id, nodes[to_idx].node_id)
-            total += edge_lookup.get(key, 0.0)
+            if key not in edge_lookup:
+                raise ValueError(f"Path step {key} has no edge in the graph")
+            total += edge_lookup[key]
         return total
 
     def _build_edge_index(self) -> np.ndarray:
