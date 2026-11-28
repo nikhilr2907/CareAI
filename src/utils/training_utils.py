@@ -295,20 +295,19 @@ def parse_args():
 
 
 def load_curriculum_from_configs(config_paths: List[str]) -> List[Tuple[str, str]]:
-    """Build curriculum list of (config_path, description) from file paths, skipping missing files."""
+    """Build curriculum list of (config_path, description) from file paths, raising on missing files."""
     curriculum = []
 
     for config_path in config_paths:
         config_file = Path(config_path)
         if not config_file.exists():
-            print(f"Warning: Config file not found: {config_path}, skipping...")
-            continue
+            raise FileNotFoundError(f"Curriculum config file not found: {config_path}")
 
         description = config_file.stem.replace("_", " ").title()
         curriculum.append((str(config_path), description))
 
     if not curriculum:
-        raise ValueError("No valid config files found for curriculum!")
+        raise ValueError("The curriculum lists no config files")
 
     return curriculum
 
