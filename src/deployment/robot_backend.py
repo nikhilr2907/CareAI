@@ -104,10 +104,10 @@ class MockRobotBackend(RobotBackend):
         sim = self.robot_simulators[robot_id]
         sim.set_path(path, task_id, num_items)
 
-    def update_simulators(self, time_delta: float):
+    def update_simulators(self, time_delta: float, start_time: float):
         """Update all simulators; this has no real-deployment equivalent since real robots move on their own."""
         for sim in self.robot_simulators:
-            sim.update(time_delta)
+            sim.update(time_delta, start_time)
 
     def get_num_robots(self) -> int:
         return len(self.robot_simulators)

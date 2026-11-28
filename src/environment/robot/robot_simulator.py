@@ -241,88 +241,102 @@ class RobotSimulator:
             expected_duration_s=edge.expected_transit_duration_s() if edge.is_lift() else 0.0,
         )
 
-    def update(self, time_delta: float) -> RobotTelemetry:
-        # Handle charging
+    def update(self, time_delta: float, start_time: float) -> RobotTelemetry:
+        """Advance the robot by time_delta seconds, carrying leftover travel onto the next edge."""
         if self.is_charging:
             self.battery_level = min(1.0, self.battery_level + self.charging_rate * time_delta)
             if self.battery_level >= 1.0:
                 self.stop_charging()
             return self.get_telemetry()
 
-        # Node 0 is a valid target, so compare to None rather than relying on truthiness.
-        if not self.path_queue and self.current_target_node is None:
-            # Robot is idle
-            self.velocity_ms = 0.0
-            return self.get_telemetry()
-
-        if self.current_edge_index is not None and 0 <= self.current_edge_index < len(
-            self.graph_state.edges
-        ):
-            # Robot is on an edge
-            edge = self.graph_state.edges[self.current_edge_index]
-
+        elapsed = 0.0
+        failures_applied = False
+        while elapsed < time_delta:
+            # Node 0 is a valid target, so compare to None rather than relying on truthiness.
+            if not self.path_queue and self.current_target_node is None:
+                self.velocity_ms = 0.0
+                break
+            if self.current_edge_index is None or not (
+                0 <= self.current_edge_index < len(self.graph_state.edges)
+            ):
+                break
+            remaining = time_delta - elapsed
             if self._transit_remaining_s is not None:
-                return self._update_lift_transit(time_delta)
-
-            self.velocity_ms = min(self.max_velocity_ms, edge.effective_speed())
-            self._apply_movement_failures(time_delta)
-            distance_traveled = self.velocity_ms * time_delta
-
-            # Update progress
-            progress_delta = distance_traveled / edge.distance_m
-            proposed_progress = self.edge_progress + progress_delta
-            # Enforce no overlap: maintain headway on the same edge/direction
-            headway_m = 0.5
-            direction_from = self.current_node_index
-            direction_to = self.current_target_node
-            max_progress = proposed_progress
-            for robot_id, (progress, from_idx, to_idx) in edge.active_robot_progress.items():
-                if robot_id == self.robot_id:
-                    continue
-                if (
-                    from_idx == direction_from
-                    and to_idx == direction_to
-                    and progress > self.edge_progress
-                ):
-                    max_progress = min(max_progress, progress - (headway_m / edge.distance_m))
-
-            if max_progress < self.edge_progress:
-                max_progress = self.edge_progress
-
-            self.edge_progress = min(max_progress, 1.0)
-
-            # Track velocity and stops for edge cost model
-            if self._current_traversal is not None:
-                self._current_traversal.velocity_samples.append(self.velocity_ms)
-                # Detect stop: was moving, now stopped
-                if self.prev_velocity_ms > 0.05 and self.velocity_ms < 0.05:
-                    self._current_traversal.stop_count += 1
-            self.prev_velocity_ms = self.velocity_ms
-
-            # Update battery
-            self.battery_level -= self.battery_drain_rate * distance_traveled
-            self.battery_level = max(0.0, self.battery_level)
-
-            # Update position (interpolate along edge)
-            from_node = self.graph_state.get_node_by_index(self.current_node_index)
-            to_node = self.graph_state.get_node_by_index(self.current_target_node)
-
-            progress = min(self.edge_progress, 1.0)
-            self.x = from_node.x + (to_node.x - from_node.x) * progress
-            self.y = from_node.y + (to_node.y - from_node.y) * progress
-
-            # Check if reached target node
-            if self.edge_progress >= 1.0:
-                if self.current_target_node is None:
-                    raise RuntimeError("An active edge requires a target node")
-                self._arrive_at_node(self.current_target_node)
+                elapsed += self._advance_lift_transit(remaining, start_time + elapsed)
+                continue
+            # Faults are drawn once per update so their rates stay per second of simulated time.
+            used = self._advance_on_edge(remaining, start_time + elapsed, not failures_applied)
+            failures_applied = True
+            if used is None:
+                break
+            elapsed += used
 
         return self.get_telemetry()
 
-    def _update_lift_transit(self, time_delta: float) -> RobotTelemetry:
-        """Advance a lift ride by elapsed time, not distance; position stays put until arrival."""
-        assert self._transit_remaining_s is not None
-        self._transit_remaining_s = max(0.0, self._transit_remaining_s - time_delta)
+    def _advance_on_edge(self, remaining: float, now: float, apply_failures: bool) -> float | None:
+        """Move along the current edge, returning the time used on arrival or None if the step ends."""
+        edge = self.graph_state.edges[self.current_edge_index]
+        self.velocity_ms = min(self.max_velocity_ms, edge.effective_speed())
+        if apply_failures:
+            self._apply_movement_failures(remaining)
+        if self.velocity_ms <= 0.0:
+            self._record_velocity_sample()
+            return None
+
+        # Enforce no overlap: maintain headway on the same edge and direction.
+        headway_m = 0.5
+        max_progress = 1.0
+        for robot_id, (progress, from_idx, to_idx) in edge.active_robot_progress.items():
+            if robot_id == self.robot_id:
+                continue
+            if (
+                from_idx == self.current_node_index
+                and to_idx == self.current_target_node
+                and progress > self.edge_progress
+            ):
+                max_progress = min(max_progress, progress - (headway_m / edge.distance_m))
+        max_progress = max(max_progress, self.edge_progress)
+
+        time_to_limit = (max_progress - self.edge_progress) * edge.distance_m / self.velocity_ms
+        reaches_node = max_progress >= 1.0 and time_to_limit <= remaining
+        time_used = time_to_limit if reaches_node else remaining
+        new_progress = min(
+            max_progress, self.edge_progress + self.velocity_ms * time_used / edge.distance_m
+        )
+        distance_traveled = (new_progress - self.edge_progress) * edge.distance_m
+        self.edge_progress = 1.0 if reaches_node else new_progress
+
+        self._record_velocity_sample()
+        self.battery_level = max(
+            0.0, self.battery_level - self.battery_drain_rate * distance_traveled
+        )
+
+        from_node = self.graph_state.get_node_by_index(self.current_node_index)
+        to_node = self.graph_state.get_node_by_index(self.current_target_node)
+        self.x = from_node.x + (to_node.x - from_node.x) * self.edge_progress
+        self.y = from_node.y + (to_node.y - from_node.y) * self.edge_progress
+
+        if not reaches_node:
+            return None
+        if self.current_target_node is None:
+            raise RuntimeError("An active edge requires a target node")
+        self._arrive_at_node(self.current_target_node, now + time_used)
+        return time_used
+
+    def _record_velocity_sample(self) -> None:
+        """Track velocity and stops for the edge cost model."""
+        if self._current_traversal is not None:
+            self._current_traversal.velocity_samples.append(self.velocity_ms)
+            if self.prev_velocity_ms > 0.05 and self.velocity_ms < 0.05:
+                self._current_traversal.stop_count += 1
+        self.prev_velocity_ms = self.velocity_ms
+
+    def _advance_lift_transit(self, remaining: float, now: float) -> float:
+        """Advance a lift ride by elapsed time, not distance, and return the time used."""
+        if self._transit_remaining_s is None:
+            raise RuntimeError("A lift ride requires a transit time")
+        time_used = min(remaining, self._transit_remaining_s)
+        self._transit_remaining_s -= time_used
         self.edge_progress = (
             1.0 - self._transit_remaining_s / self._transit_total_s
             if self._transit_total_s > 0
@@ -333,9 +347,9 @@ class RobotSimulator:
         if self._transit_remaining_s <= 0.0:
             if self.current_target_node is None:
                 raise RuntimeError("An active edge requires a target node")
-            self._arrive_at_node(self.current_target_node)
-
-        return self.get_telemetry()
+            self._arrive_at_node(self.current_target_node, now + time_used)
+            return time_used
+        return remaining
 
     _STUCK_TRIGGER_RATE_PER_S = 0.0005
     _STUCK_DURATION_RANGE_S = (5.0, 20.0)
@@ -360,10 +374,9 @@ class RobotSimulator:
         if np.random.random() < self._SLIP_TRIGGER_PROB:
             self.velocity_ms *= self._SLIP_FACTOR
 
-    def _arrive_at_node(self, node_idx: int):
-        # Finalize traversal record before clearing edge state
+    def _arrive_at_node(self, node_idx: int, arrival_time: float) -> None:
         if self._current_traversal is not None:
-            # exit_time is set by environment via finalize_traversal()
+            self._current_traversal.exit_time = arrival_time
             self.traversal_records.append(self._current_traversal)
             self._current_traversal = None
 
@@ -382,6 +395,7 @@ class RobotSimulator:
             next_node = self.path_queue.pop(0)
             self.current_target_node = next_node
             self._start_edge_traversal(node_idx, next_node)
+            self.set_traversal_entry_time(arrival_time)
         else:
             # Reached final destination
             self.current_target_node = None
@@ -450,12 +464,6 @@ class RobotSimulator:
     def set_traversal_approaching_count(self, count: int):
         if self._current_traversal is not None:
             self._current_traversal.approaching_robot_count = count
-
-    def finalize_current_traversal(self, exit_time: float):
-        if self.traversal_records:
-            latest = self.traversal_records[-1]
-            if latest.exit_time == 0.0:
-                latest.exit_time = exit_time
 
     def get_and_clear_traversal_records(self) -> List[EdgeTraversalRecord]:
         records = self.traversal_records

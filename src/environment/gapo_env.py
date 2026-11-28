@@ -578,10 +578,7 @@ class GAPOTaskAssignmentEnv:
         for robot, simulator in zip(self.robots, self.robot_simulators):
             if simulator is None:
                 raise RuntimeError("This operation requires a simulated robot")
-            # Needed below to detect whether this update crossed onto/off an edge.
-            prev_edge_idx = simulator.current_edge_index
-
-            telemetry = simulator.update(dt)
+            telemetry = simulator.update(dt, self.current_time)
             telemetry.timestamp = self.current_time
 
             robot_id = simulator.robot_id
@@ -598,15 +595,6 @@ class GAPOTaskAssignmentEnv:
                 num_nodes=num_nodes,
                 num_edges=num_edges,
             )
-
-            if prev_edge_idx is not None and simulator.current_edge_index != prev_edge_idx:
-                simulator.finalize_current_traversal(self.current_time)
-
-            if (
-                simulator.current_edge_index is not None
-                and simulator.current_edge_index != prev_edge_idx
-            ):
-                simulator.set_traversal_entry_time(self.current_time)
 
             if noisy_telemetry is not None:
                 robot.update_telemetry(noisy_telemetry)
