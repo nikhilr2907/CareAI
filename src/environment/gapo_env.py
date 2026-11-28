@@ -26,6 +26,7 @@ from .state_layout import (
     TASK_NODE_SLOTS,
     TIME_OF_DAY,
     TIME_TO_STOCKOUT_H,
+    reversed_edge_columns,
 )
 from .tasks.task_generator import (
     DEFAULT_MIN_REPLENISHMENT_DEADLINE_S,
@@ -1099,8 +1100,10 @@ class GAPOTaskAssignmentEnv:
 
         edge_features_orig, edge_node_indices_orig = self._active_graph.get_edge_features_complete()
 
-        # edge_index (built below) is bidirectional, so edge features must be duplicated to match.
-        edge_features = np.vstack([edge_features_orig, edge_features_orig])
+        # edge_index (built below) adds a reverse copy of each edge, with its direction columns swapped.
+        edge_features = np.vstack(
+            [edge_features_orig, edge_features_orig[:, list(reversed_edge_columns())]]
+        )
         edge_node_indices = np.vstack([edge_node_indices_orig, edge_node_indices_orig[:, [1, 0]]])
 
         edge_index = self._build_edge_index()

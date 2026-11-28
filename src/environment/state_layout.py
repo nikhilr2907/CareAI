@@ -110,6 +110,23 @@ def feature_indices(names: tuple[str, ...], wanted: tuple[str, ...]) -> tuple[in
     return tuple(names.index(name) for name in wanted)
 
 
+# Edge columns that describe the direction of travel and swap when an edge is walked backwards.
+EDGE_DIRECTION_PAIRS: tuple[tuple[str, str], ...] = (
+    ("entry_x", "exit_x"),
+    ("entry_y", "exit_y"),
+    ("same_direction_robots", "opposite_direction_robots"),
+)
+
+
+def reversed_edge_columns() -> tuple[int, ...]:
+    """Return the column order that turns a forward edge feature row into its reverse."""
+    order = list(range(len(EDGE_FEATURE_NAMES)))
+    for first, second in EDGE_DIRECTION_PAIRS:
+        i, j = feature_indices(EDGE_FEATURE_NAMES, (first, second))
+        order[i], order[j] = j, i
+    return tuple(order)
+
+
 # Pickup node then drop node, gathered from the GNN node embeddings.
 TASK_NODE_SLOTS = 2
 # Current node then target node, gathered from the GNN node embeddings.
