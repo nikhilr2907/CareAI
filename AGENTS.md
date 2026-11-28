@@ -6,11 +6,6 @@ These rules apply to every person and agent working in this repository.
 
 CareRobotics simulates hospital supply robots and trains a GAPO reinforcement learning policy that decides which robot serves each task.
 
-Two branches share all code except the layout layer.
-
-- `main` models the hospital.
-- `pilot_trial` models the ILC pilot site and lives in the worktree at `../pilot_trial`, next to this repository.
-
 ## Round 1 Scope
 
 Round 1 produces a clean, correct and documented codebase.
@@ -25,7 +20,7 @@ Round 1 produces a clean, correct and documented codebase.
 
 - Make one logical change per commit with a conventional prefix such as `fix:`, `refactor:` or `docs:`.
 - State in each commit message what was wrong, the evidence and any change in behaviour.
-- Apply every change to both branches in the same sitting and check them with `tools/branch_audit.py`.
+- Check shared code changes for branch parity with `tools/branch_audit.py`.
 - Confirm a bug in the code, with a file and line reference, before fixing it.
 - After a change, pre-commit must pass and a short smoke run on `configs/small_demo_hospital.json` must complete.
 - There is no test suite by design. Verify with smoke runs.
@@ -39,8 +34,8 @@ Round 1 produces a clean, correct and documented codebase.
 - Agents propose deletions and never delete on their own.
 - Every proposed deletion lists the path and a one line reason, and the user approves the list.
 - Untracked files are zipped to a backup outside the repository before deletion, because git cannot restore them.
-- `tools/branch_audit.py`, `configs/` and the `../pilot_trial` worktree are protected.
-- `notes/audit_2026-11/` is kept for reference only. Re-verify anything taken from it against the current code.
+- `tools/branch_audit.py` and the local `configs/` folder are protected.
+- `notes/audit_2026-11-28/` holds the current bug audit. Re-verify each bug against the current code before fixing it.
 
 ## Code Standards
 
@@ -72,6 +67,7 @@ Round 1 produces a clean, correct and documented codebase.
 - Prefer composition to deep inheritance.
 - Keep it simple. Add an abstraction only when it removes real duplication or complexity.
 - Use descriptive names, early returns and named constants instead of magic numbers.
+- Do not hardcode values that are defined elsewhere, such as feature column positions, sizes or ids. Derive them from their single source, for example by looking up column names in `state_layout.py`.
 - Fail loudly. No bare `except`, no silent fallbacks and no hidden default values that mask bugs.
 - Validate data at system boundaries such as config loading and robot telemetry.
 - Log with the module logger, never with `print`.
