@@ -19,6 +19,8 @@ class Memory:
         self.rewards = []
         self.is_terminals = []
         self.robot_masks = []
+        # Per entry: None bootstraps from the next entry; a state dict bootstraps from V(state) and breaks the λ-chain.
+        self.bootstrap_states = []
         # step_assignment_groups: lists of memory indices for assignments made in the same step
         self.step_assignment_groups = []
 
@@ -29,6 +31,7 @@ class Memory:
         del self.rewards[:]
         del self.is_terminals[:]
         del self.robot_masks[:]
+        del self.bootstrap_states[:]
         del self.step_assignment_groups[:]
 
 
@@ -409,20 +412,14 @@ class GAPOPPO:
                 state_dict_tensors, old_actions, robot_mask_tensors
             )
             values = values.squeeze(-1)
-
-            if next_state_dict is not None:
-                next_state_tensor = self._state_dict_to_tensor(next_state_dict)
-                _, next_value, _, _, _, _ = self.policy.evaluate_actions(
-                    [next_state_tensor],
-                    torch.zeros(1, dtype=torch.long).to(self.device),
-                    [robot_mask_tensors[-1] if robot_mask_tensors else None],
-                )
-                next_value = next_value.squeeze().to(self.device)
-            else:
-                next_value = torch.tensor(0.0).to(self.device)
+            next_values, chain_mask = self._bootstrap_values(
+                memory, values, next_state_dict, robot_mask_tensors
+            )
 
         # GAE advantages on raw reward scale; critic trains on raw returns, actor sees normalized advantages.
-        raw_advantages = self._compute_gae(rewards_tensor, values, next_value, memory.is_terminals)
+        raw_advantages = self._compute_gae(
+            rewards_tensor, values, next_values, chain_mask, memory.is_terminals
+        )
 
         returns = (raw_advantages + values).detach()  # discounted return targets for critic
 
@@ -525,27 +522,67 @@ class GAPOPPO:
 
         self.policy.reset_episode_tracking()
 
+    def _bootstrap_values(
+        self,
+        memory: Memory,
+        values: torch.Tensor,
+        next_state_dict: Dict[str, np.ndarray] | None,
+        robot_mask_tensors: List[torch.Tensor | None],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return per-entry bootstrap values and λ-chain masks from memory.bootstrap_states."""
+        T = len(values)
+        boot = memory.bootstrap_states or [None] * T
+        if len(boot) != T:
+            raise ValueError(f"bootstrap_states has {len(boot)} entries, expected {T}")
+
+        # An entry with no stored state that is last in the buffer bootstraps from the rollout end.
+        bootstrap_from = {}
+        for t, state in enumerate(boot):
+            if state is not None:
+                bootstrap_from[t] = state
+            elif t == T - 1:
+                bootstrap_from[t] = next_state_dict
+
+        cut = list(bootstrap_from)
+        next_values = torch.cat([values[1:], values.new_zeros(1)])
+        next_values[cut] = 0.0  # rollout end with no next_state_dict keeps the old zero bootstrap
+        chain_mask = torch.ones(T, dtype=torch.float32, device=self.device)
+        chain_mask[cut] = 0.0
+
+        explicit = {t: s for t, s in bootstrap_from.items() if s is not None}
+        if explicit:
+            idx = list(explicit)
+            _, boot_values, _, _, _, _ = self.policy.evaluate_actions(
+                [self._state_dict_to_tensor(s) for s in explicit.values()],
+                torch.zeros(len(idx), dtype=torch.long, device=self.device),
+                [robot_mask_tensors[t] for t in idx],
+            )
+            next_values[idx] = boot_values.squeeze(-1)
+
+        return next_values, chain_mask
+
     def _compute_gae(
         self,
         rewards: torch.Tensor,
         values: torch.Tensor,
-        next_value: torch.Tensor,
+        next_values: torch.Tensor,
+        chain_mask: torch.Tensor,
         is_terminals: List[bool],
     ) -> torch.Tensor:
         """Compute Generalized Advantage Estimation (GAE) advantages via a reverse scan over TD-error deltas."""
         T = len(rewards)
 
-        # Pre-compute next values and terminal masks as tensors to eliminate branching inside the reverse loop.
-        next_values = torch.cat([values[1:], next_value.unsqueeze(0)])
-        masks = (~torch.tensor(is_terminals, dtype=torch.bool, device=self.device)).float()
-        deltas = rewards + self.gamma * next_values * masks - values
+        # Terminals cut both the bootstrap and the λ-chain; chain_mask cuts only the chain.
+        not_terminal = (~torch.tensor(is_terminals, dtype=torch.bool, device=self.device)).float()
+        deltas = rewards + self.gamma * not_terminal * next_values - values
+        chain = (chain_mask * not_terminal).tolist()
 
         # Each term depends on the next, so this reverse scan can't be parallelised without a parallel-scan algorithm.
         advantages = torch.zeros(T, dtype=torch.float32, device=self.device)
         gae = 0.0
         coeff = self.gamma * self.lambda_gae
         for t in reversed(range(T)):
-            gae = deltas[t].item() + coeff * masks[t].item() * gae
+            gae = deltas[t].item() + coeff * chain[t] * gae
             advantages[t] = gae
 
         return advantages

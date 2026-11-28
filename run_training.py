@@ -332,7 +332,8 @@ def main():
 
     memory = Memory()
     task_to_memory_idx: dict = {}  # task_id -> memory index at assignment; routes completion bonuses to causal slot
-    open_assignments: dict = {}  # task_id -> {state, action, logprob, mask, reward, born_iter}; survives clear_memory()
+    rollout_entries: list = []  # open_assignments entry per in-rollout memory index; holds that decision's next_state
+    open_assignments: dict = {}  # task_id -> {state, next_state, action, logprob, mask, reward, born_iter}; survives clear_memory()
     closed_buffer: list = []  # completed open_assignment entries ready for next PPO update
     OPEN_ASSIGNMENT_TTL = (
         5  # discard open_assignments entries older than this many rollouts (stuck/lost tasks)
@@ -399,10 +400,16 @@ def main():
 
             assignments_this_step = 0
             step_memory_indices = []  # Track memory indices for this step's assignments
+            awaiting_next_state: list[
+                dict
+            ] = []  # open_assignments entries whose post-decision state is the next refresh
             while len(env.pending_tasks) > 0 and assignments_this_step < max_assignments_per_step:
                 task = env.pending_tasks[0]
                 # Ranking can change the current task since the preceding env.step().
                 state_dict = env._get_state_dict()
+                for entry in awaiting_next_state:
+                    entry["next_state"] = state_dict
+                awaiting_next_state.clear()
                 robot_mask = env.get_robot_availability_mask(task)
                 if not robot_mask.any():
                     # No robot can take work this step — leave the task pending rather than force an assignment.
@@ -483,6 +490,7 @@ def main():
                 assignment_reward = 0.5 * max(-1.0, min(1.0, feasibility))
                 open_assignments[task.task_id] = {
                     "state": state_dict,
+                    "next_state": None,
                     "action": action,
                     "logprob": memory.logprobs[mem_idx_before],
                     "mask": robot_mask,
@@ -490,6 +498,8 @@ def main():
                     "assignment_reward": assignment_reward,
                     "born_iter": iteration,
                 }
+                awaiting_next_state.append(open_assignments[task.task_id])
+                rollout_entries.append(open_assignments[task.task_id])
 
                 task_logger.log_assignment(
                     task,
@@ -502,6 +512,7 @@ def main():
                 )
                 memory.rewards.append(0.0)
                 memory.is_terminals.append(False)
+                memory.bootstrap_states.append(None)
 
             # Record step assignment group for ranking loss
             if len(step_memory_indices) > 1:
@@ -509,6 +520,8 @@ def main():
 
             prev_completed = len(env.completed_tasks)
             state_dict, _, _, info = env.step(dt=timesteps_per_decision)
+            for entry in awaiting_next_state:
+                entry["next_state"] = state_dict
 
             # Per-task completion credits (base + timeliness + stock bonuses) come back via info.
             newly_completed = env.completed_tasks[prev_completed:]
@@ -592,16 +605,21 @@ def main():
 
             # No episode resets — simulation runs continuously.
 
-        # Inject cross-rollout entries; is_terminals=True gives single-step GAE without bootstrapping.
+        # Inject cross-rollout entries; each bootstraps from its own post-decision state, not its neighbours.
         for entry in closed_buffer:
             if iteration - entry["born_iter"] <= OPEN_ASSIGNMENT_TTL:
                 memory.state_dicts.append(entry["state"])
                 memory.actions.append(entry["action"])
                 memory.logprobs.append(entry["logprob"])
                 memory.rewards.append(entry["reward"])
-                memory.is_terminals.append(True)
+                memory.is_terminals.append(False)
                 memory.robot_masks.append(entry["mask"])
+                memory.bootstrap_states.append(entry["next_state"])
         closed_buffer.clear()
+
+        # The last in-rollout entry bootstraps from its own next state, not the carried block appended after it.
+        if rollout_entries:
+            memory.bootstrap_states[len(rollout_entries) - 1] = rollout_entries[-1]["next_state"]
 
         # Strip incomplete-task entries (reward=0) from memory; their bonus arrives via closed_buffer later.
         if open_assignments and task_to_memory_idx:
@@ -610,6 +628,10 @@ def main():
             }
             if pending_mem_indices:
                 keep = [i for i in range(len(memory.actions)) if i not in pending_mem_indices]
+                # A kept entry whose successor is stripped bootstraps from its own next state, cutting the λ-chain there.
+                for i in keep:
+                    if i + 1 in pending_mem_indices:
+                        memory.bootstrap_states[i] = rollout_entries[i]["next_state"]
                 idx_remap = {old: new for new, old in enumerate(keep)}
                 memory.state_dicts = [memory.state_dicts[i] for i in keep]
                 memory.actions = [memory.actions[i] for i in keep]
@@ -617,6 +639,7 @@ def main():
                 memory.rewards = [memory.rewards[i] for i in keep]
                 memory.is_terminals = [memory.is_terminals[i] for i in keep]
                 memory.robot_masks = [memory.robot_masks[i] for i in keep]
+                memory.bootstrap_states = [memory.bootstrap_states[i] for i in keep]
                 new_groups = []
                 for group in memory.step_assignment_groups:
                     new_group = [idx_remap[i] for i in group if i in idx_remap]
@@ -644,6 +667,7 @@ def main():
                 raise
         memory.clear_memory()
         task_to_memory_idx.clear()  # indices invalid after clear; reset before next rollout
+        rollout_entries.clear()
         # Prune open_assignments beyond TTL (stuck/lost tasks that never completed).
         stale_ids = [
             pid
