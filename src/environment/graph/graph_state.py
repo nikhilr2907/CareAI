@@ -3,7 +3,7 @@ from typing import List, Optional
 
 import numpy as np
 
-from ..state_layout import EDGE_FEATURE_NAMES, NODE_BASE_FEATURE_NAMES
+from ..state_layout import EDGE_FEATURE_NAMES, NODE_BASE_FEATURE_NAMES, SKU_STAT_FEATURE_NAMES
 from .edge import GraphEdge
 from .node import GraphNode
 
@@ -474,7 +474,7 @@ class GraphState:
         num_cat = len(category_order)
         num_nodes = len(self.nodes)
         num_skus = len(sku_order)
-        sku_feat_dim = num_cat + 10
+        sku_feat_dim = num_cat + len(SKU_STAT_FEATURE_NAMES)
 
         sku_features = np.zeros((num_nodes, num_skus, sku_feat_dim), dtype=np.float32)
         sku_mask = np.zeros((num_nodes, num_skus), dtype=np.float32)
@@ -526,16 +526,20 @@ class GraphState:
                 else:
                     weekday_std = 0.0
 
-                offset = num_cat
-                sku_features[ni, si, offset + 0] = stock_ratio
-                sku_features[ni, si, offset + 1] = reorder_ratio
-                sku_features[ni, si, offset + 2] = par_ratio
-                sku_features[ni, si, offset + 3] = max_ratio
-                sku_features[ni, si, offset + 4] = demand_mean
-                sku_features[ni, si, offset + 5] = demand_k
-                sku_features[ni, si, offset + 6] = intraday_peak
-                sku_features[ni, si, offset + 7] = intraday_offpeak
-                sku_features[ni, si, offset + 8] = weekday_std
-                sku_features[ni, si, offset + 9] = area_mult
+                stats = [
+                    stock_ratio,
+                    reorder_ratio,
+                    par_ratio,
+                    max_ratio,
+                    demand_mean,
+                    demand_k,
+                    intraday_peak,
+                    intraday_offpeak,
+                    weekday_std,
+                    area_mult,
+                ]
+                if len(stats) != len(SKU_STAT_FEATURE_NAMES):
+                    raise ValueError("SKU features no longer match SKU_STAT_FEATURE_NAMES")
+                sku_features[ni, si, num_cat:] = stats
 
         return sku_features, sku_mask

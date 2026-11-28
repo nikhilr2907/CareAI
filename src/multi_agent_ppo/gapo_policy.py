@@ -6,6 +6,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from ..environment.state_layout import SKU_STAT_FEATURE_NAMES
 from .gapo_attention import GAPOAttentionModule
 from .gapo_gnn_encoders import (
     DEFAULT_INPUT_ENCODING,
@@ -149,28 +150,27 @@ class GAPOPolicyNetwork(nn.Module):
             nn.Linear(128, 1),
         )
 
-    def _pool_sku_embeddings(self, node_sku_features, node_sku_mask):
-        if self.sku_encoder is None or node_sku_features is None:
-            return None
-        num_nodes, num_skus, _ = node_sku_features.shape
-        feats = node_sku_features.view(num_nodes * num_skus, -1)
-        embeds = self.sku_encoder(feats).view(num_nodes, num_skus, self.sku_embed_dim)
-
-        if node_sku_mask is None:
-            weights = torch.ones((num_nodes, num_skus), device=embeds.device)
-        else:
-            weights = node_sku_mask.float()
-
-        if self.sku_feat_dim is not None and self.sku_feat_dim > 0:
-            cat_len = max(self.sku_feat_dim - 10, 0)
-            if cat_len < self.sku_feat_dim:
-                stock_ratio = node_sku_features[:, :, cat_len]
-                weights = weights * (1.0 - stock_ratio).clamp(min=0.0)
-
-        weights_sum = weights.sum(dim=1, keepdim=True).clamp(min=1e-6)
-        weights = weights / weights_sum
-        pooled = (embeds * weights.unsqueeze(-1)).sum(dim=1)
-        return pooled
+    def _pool_sku_embeddings(
+        self, node_sku_features: torch.Tensor, node_sku_mask: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Pool [..., S, F] SKU rows into [..., E] node vectors, weighting emptier shelves more."""
+        if self.sku_encoder is None or self.sku_feat_dim is None:
+            raise ValueError("SKU features were given to a policy built without an SKU encoder")
+        embeds = self.sku_encoder(node_sku_features)
+        weights = (
+            torch.ones(node_sku_features.shape[:-1], device=embeds.device)
+            if node_sku_mask is None
+            else node_sku_mask.float()
+        )
+        stock_ratio_column = (
+            self.sku_feat_dim
+            - len(SKU_STAT_FEATURE_NAMES)
+            + SKU_STAT_FEATURE_NAMES.index("stock_ratio")
+        )
+        stock_ratio = node_sku_features[..., stock_ratio_column]
+        weights = weights * (1.0 - stock_ratio).clamp(min=0.0)
+        weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+        return (embeds * weights.unsqueeze(-1)).sum(dim=-2)
 
     def forward(
         self,
@@ -351,13 +351,7 @@ class GAPOPolicyNetwork(nn.Module):
             sku_mask = None
             if state_dicts[0].get("node_sku_mask") is not None:
                 sku_mask = self._stack(state_dicts, "node_sku_mask")
-            pooled_list = []
-            for i in range(batch_size):
-                pooled = self._pool_sku_embeddings(
-                    sku_feats[i], sku_mask[i] if sku_mask is not None else None
-                )
-                pooled_list.append(pooled)
-            pooled = torch.stack(pooled_list, dim=0)
+            pooled = self._pool_sku_embeddings(sku_feats, sku_mask)
             node_continuous = torch.cat([node_continuous, pooled], dim=-1)
 
         # Build batched graph inputs via disjoint union

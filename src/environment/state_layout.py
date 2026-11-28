@@ -110,6 +110,21 @@ def feature_indices(names: tuple[str, ...], wanted: tuple[str, ...]) -> tuple[in
     return tuple(names.index(name) for name in wanted)
 
 
+# Per-SKU statistics that follow the category one-hot in each node SKU feature row.
+SKU_STAT_FEATURE_NAMES: tuple[str, ...] = (
+    "stock_ratio",
+    "reorder_ratio",
+    "par_ratio",
+    "max_ratio",
+    "demand_mean",
+    "demand_dispersion_k",
+    "intraday_peak",
+    "intraday_offpeak",
+    "weekday_std",
+    "area_multiplier",
+)
+
+
 # Edge columns that describe the direction of travel and swap when an edge is walked backwards.
 EDGE_DIRECTION_PAIRS: tuple[tuple[str, str], ...] = (
     ("entry_x", "exit_x"),
