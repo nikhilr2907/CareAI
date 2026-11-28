@@ -743,6 +743,10 @@ class GAPOTaskAssignmentEnv:
                 if task.leg_type == "dropoff" and task.task_type == "replenishment":
                     to_node = self._active_graph.nodes[task.to_location_index]
                     if task.sku_id:
+                        if task.sku_id in to_node.sku_inventory:
+                            task.sku_stock_before_dropoff = float(
+                                to_node.sku_inventory[task.sku_id]["stock"]
+                            )
                         to_node.restock_sku(task.sku_id, delivered_items)
                         to_node.recalc_category_inventory()
                         to_node.stock_level = sum(
@@ -907,14 +911,9 @@ class GAPOTaskAssignmentEnv:
             # arrives proactively (before the shelf is nearly empty).
             if task.task_type == "replenishment" and task.leg_type == "dropoff":
                 to_node = self._active_graph.nodes[task.to_location_index]
-                if (
-                    task.sku_id
-                    and getattr(to_node, "sku_inventory", None)
-                    and task.sku_id in to_node.sku_inventory
-                ):
+                if task.sku_id is not None and task.sku_stock_before_dropoff is not None:
                     sku_data = to_node.sku_inventory[task.sku_id]
-                    pre_stock = max(0.0, float(sku_data["stock"]) - task.num_items)
-                    pre_ratio = pre_stock / max(float(sku_data["max"]), 1.0)
+                    pre_ratio = task.sku_stock_before_dropoff / max(float(sku_data["max"]), 1.0)
                 else:
                     pre_ratio = 0.0
                 task_reward += 10.0 * pre_ratio
