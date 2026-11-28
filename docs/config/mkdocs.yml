@@ -3,8 +3,12 @@ site_description: Task allocation and fleet orchestration for hospital restockin
 repo_url: https://github.com/nikhilr2907/CareAI
 repo_name: CareAI
 
-docs_dir: docs
+docs_dir: ..
+site_dir: ../../site
 exclude_docs: |
+  /config/
+  /development.md
+  /getting-started.md
   /bsa_*
 
 theme:
@@ -37,11 +41,9 @@ markdown_extensions:
           format: !!python/name:pymdownx.superfences.fence_code_format
 
 nav:
-  - Overview: index.md
-  - Getting started: getting-started.md
+  - Brief: index.md
   - Environments: environments.md
   - Core interface: core-interface.md
   - ROS bridge: ros-bridge.md
   - Policy and training: policy-and-training.md
   - Reliability: reliability.md
-  - Development: development.md

@@ -32,6 +32,7 @@ Round 1 produces a clean, correct and documented codebase.
 - Do not write tests or new Markdown documents unless the user asks for them.
 - Flag any change to results, features, checkpoint format or config schema in the commit message.
 - Commit only when the user asks.
+- Never attribute work to Claude or any AI tool. No co-author lines, trailers or generated-by notes in commits, pull requests or files.
 
 ## Deletion Policy
 

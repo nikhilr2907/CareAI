@@ -24,7 +24,7 @@ utilities/**
 !AGENTS.md
 !CLAUDE.md
 !docs/**/*.md
-!mkdocs.yml
+!docs/config/mkdocs.yml
 !.readthedocs.yaml
 
 # Local planning notes and demo visuals
@@ -50,3 +50,7 @@ htmlcov/
 
 # Local test scratch (not shared)
 tests/
+
+# Local setup guide
+/docs/getting-started.md
+/docs/development.md

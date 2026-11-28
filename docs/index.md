@@ -1,8 +1,15 @@
-# CareRobotics
+# Brief
 
 CareRobotics builds robots that restock hospital wards. This repository holds the task allocation software that decides which robot does which job. A multi agent reinforcement learning policy, GAPO, scores robots against pending tasks and assigns the best match.
 
 The same policy and environment code runs in simulation for training and in a hospital or pilot site for real deployment. Only the layout, demand model and robot connection change between the two.
+
+## Capabilities
+
+- Simulate stock consumption and replenishment across a supply network.
+- Prioritise pending tasks and choose robots using the GAPO policy.
+- Coordinate pickup, delivery, routing and charging across a robot fleet.
+- Record inventory, delivery and fleet activity for analysis.
 
 ## How the pieces fit together
 
@@ -24,7 +31,6 @@ The config describes the hospital layout, the stock held at each location and ho
 
 ## Where to start
 
-Read [Getting started](getting-started.md) to install the project and run a training or deployment script.
 
 Read [Environments](environments.md) for the two layouts this codebase supports, a hospital ward and the ILC pilot site.
 
@@ -36,4 +42,3 @@ Read [Policy and training](policy-and-training.md) for how GAPO scores robots an
 
 Read [Reliability](reliability.md) for the sim to real gap and what guards against it today.
 
-Read [Development](development.md) for checks, hooks and type coverage.
