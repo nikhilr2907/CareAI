@@ -313,18 +313,17 @@ def main():
         "Saved initial policy for matched learning-curve evaluation: %s", initial_checkpoint
     )
     policy_params = sum(p.numel() for p in ppo.policy.parameters())
-    policy_old_params = sum(p.numel() for p in ppo.policy_old.parameters())
     edge_cost_params = 0
     if (
         hasattr(env, "edge_cost_manager")
         and getattr(env.edge_cost_manager, "model", None) is not None
     ):
         edge_cost_params = sum(p.numel() for p in env.edge_cost_manager.model.parameters())
-    total_params = policy_params + policy_old_params + edge_cost_params
+    # policy_old is a frozen copy of the policy, so it is not counted again.
+    total_params = policy_params + edge_cost_params
     trainable_params = sum(p.numel() for p in ppo.policy.parameters() if p.requires_grad)
     logger.info(
         f"Model parameters: policy={policy_params:,} "
-        f"policy_old={policy_old_params:,} "
         f"edge_cost={edge_cost_params:,} total={total_params:,} "
         f"trainable={trainable_params:,}"
     )
@@ -473,9 +472,11 @@ def main():
                     env.current_time,
                     is_warmup=(iteration <= warmup_iters),
                     used_heuristic=_used_heuristic,
+                    action_logprob=logprob,
+                    action_entropy=action_entropy,
+                    top_robot_prob=max(robot_logits) if robot_logits is not None else None,
                     queue_features=state_dict.get("queue_features"),
                     robot_logits=robot_logits,
-                    action_entropy=action_entropy,
                 )
 
                 num_assignments += 1
@@ -749,17 +750,17 @@ def main():
             config_rewards = []
             iterations_on_current_config = 0
 
-        loss_info_current = ppo.get_last_loss_info()
-        if loss_info_current:
+        # A skipped update leaves the previous losses in place, so only fresh ones are shown.
+        if current_losses:
             robot_states_str = " | ".join(
                 f"R{r.robot_id}:{'CHARGING' if s.is_charging else ('ROUTING_TO_CHARGE' if r.robot_id in env._robots_routing_to_charge else 'AVAIL' if s.active_task_id is None else 'BUSY')} bat={s.battery_level:.3f}"
                 for r, s in zip(env.robots, env.robot_simulators)
             )
             logger.info(
                 f"[ITER {iteration}] Reward={iteration_reward:.2f} | "
-                f"Actor={loss_info_current.get('actor_loss', 0):.4f} | "
-                f"Clip={loss_info_current.get('clip_fraction', 0):.4f} | "
-                f"GradNorm={loss_info_current.get('grad_norm', 0):.2f} | "
+                f"Actor={current_losses.get('actor_loss', 0):.4f} | "
+                f"Clip={current_losses.get('clip_fraction', 0):.4f} | "
+                f"GradNorm={current_losses.get('grad_norm', 0):.2f} | "
                 f"Buf={buffer_size} | "
                 f"Assigned={num_assignments} Pending={len(env.pending_tasks)} | "
                 f"{robot_states_str}"
@@ -769,7 +770,7 @@ def main():
 
         if iteration % log_interval == 0:
             avg_reward = np.mean(iteration_rewards[-log_interval:])
-            loss_info = ppo.get_last_loss_info()
+            loss_info = current_losses
 
             logger.info(
                 f"\nIteration {iteration}/{max_training_iterations} ({100 * iteration / max_training_iterations:.1f}%)"

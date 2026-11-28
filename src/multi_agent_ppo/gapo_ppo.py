@@ -479,7 +479,8 @@ class GAPOPPO:
                 f"Ranking={ranking_loss.item():.4f}"
             )
 
-            if epoch == 0:
+            # The first epoch has a ratio of 1, so only the last one shows how far the policy moved.
+            if epoch == self.K_epochs - 1:
                 self.last_loss_info = {
                     "total_loss": loss.item(),
                     "actor_loss": actor_loss.item(),
