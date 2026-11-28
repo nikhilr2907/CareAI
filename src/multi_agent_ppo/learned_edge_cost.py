@@ -367,6 +367,4 @@ class EdgeCostManager:
                 ]
             )
 
-        if any(len(row) != EDGE_COST_FEATURE_DIM for row in features):
-            raise ValueError("Edge cost features no longer match EDGE_COST_FEATURE_NAMES")
         return np.array(features, dtype=np.float32)

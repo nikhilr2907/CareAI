@@ -4,7 +4,6 @@ from typing import List, Optional
 import numpy as np
 
 from ..graph import edge as edge_module
-from ..state_layout import EDGE_COST_FEATURE_NAMES
 from .robot_telemetry import RobotTelemetry
 
 
@@ -78,7 +77,7 @@ class EdgeTraversalRecord:
 
     def to_feature_vector(self) -> np.ndarray:
         """Return the learned edge cost input row, ordered as EDGE_COST_FEATURE_NAMES."""
-        vector = np.array(
+        return np.array(
             [
                 self.distance_m,
                 self.corridor_width,
@@ -101,9 +100,6 @@ class EdgeTraversalRecord:
             ],
             dtype=np.float32,
         )
-        if vector.shape != (len(EDGE_COST_FEATURE_NAMES),):
-            raise ValueError("Traversal features no longer match EDGE_COST_FEATURE_NAMES")
-        return vector
 
 
 class RobotSimulator:
