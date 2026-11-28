@@ -133,7 +133,7 @@ class GAPOPolicyNetwork(nn.Module):
             nn.Linear(hidden_dim // 2, 1),
         )
 
-        self.queue_input_norm = FeatureNormalizer(queue_feat_dim)
+        self.queue_input_norm = FeatureNormalizer(queue_feat_dim, QUEUE_PASSTHROUGH_FEATURES)
         self.queue_input_expand, queue_input_dim = InputExpanderFactory.build(
             input_encoding, queue_feat_dim, QUEUE_PASSTHROUGH_FEATURES
         )

@@ -59,6 +59,57 @@ QUEUE_FEATURE_NAMES: tuple[str, ...] = (
     "num_robots",
 )
 
+NODE_BASE_FEATURE_NAMES: tuple[str, ...] = (
+    "center_x",
+    "center_y",
+    "width",
+    "height",
+    "area",
+    "stock_level",
+    "consumption_rate",
+    "time_to_stockout_h",
+    "served_beds",
+    "floor",
+    "num_locations",
+    "num_shelves",
+    "num_skus",
+    "num_categories",
+    "consumption_enabled",
+)
+
+EDGE_FEATURE_NAMES: tuple[str, ...] = (
+    "distance_m",
+    "corridor_width",
+    "max_v_ms",
+    "entry_x",
+    "entry_y",
+    "exit_x",
+    "exit_y",
+    "clutter_level",
+    "num_active_robots",
+    "has_patient_bed",
+    "current_weight",
+    "base_cost_s",
+    "floor_delta",
+    "mode_none",
+    "mode_walk",
+    "mode_lift",
+    "mode_stairs",
+    "same_direction_robots",
+    "opposite_direction_robots",
+    "approaching_robots",
+    "people_count",
+    "congestion_factor",
+    "corridor_capacity",
+    "is_congested",
+)
+
+
+def feature_indices(names: tuple[str, ...], wanted: tuple[str, ...]) -> tuple[int, ...]:
+    """Return the column positions of the wanted feature names, raising if any is unknown."""
+    return tuple(names.index(name) for name in wanted)
+
+
 # Pickup node then drop node, gathered from the GNN node embeddings.
 TASK_NODE_SLOTS = 2
 # Current node then target node, gathered from the GNN node embeddings.

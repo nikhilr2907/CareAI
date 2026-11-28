@@ -7,33 +7,56 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import GATConv, SAGEConv
 
-from ..environment.state_layout import MISSING_ID, ROBOT_NODE_SLOTS, TASK_NODE_SLOTS
+from ..environment.state_layout import (
+    EDGE_FEATURE_NAMES,
+    MISSING_ID,
+    NODE_BASE_FEATURE_NAMES,
+    QUEUE_FEATURE_NAMES,
+    ROBOT_FEATURE_NAMES,
+    ROBOT_NODE_SLOTS,
+    TASK_FEATURE_NAMES,
+    TASK_NODE_SLOTS,
+    feature_indices,
+)
+
+# Floors the standardising spread so a feature seen at one value cannot explode when it first moves.
+MIN_FEATURE_STD = 0.1
 
 
 class FeatureNormalizer(nn.Module):
-    """Standardise symlog inputs and compress extremes without saturating finite values."""
+    """Standardise symlog inputs, compress extremes and pass already encoded columns through."""
 
     mean: torch.Tensor
     var: torch.Tensor
     count: torch.Tensor
+    passthrough_mask: torch.Tensor
 
-    def __init__(self, num_features: int, clip: float = 10.0, eps: float = 1e-4) -> None:
+    def __init__(self, num_features: int, passthrough: Sequence[int], clip: float = 10.0) -> None:
         super().__init__()
+        invalid = [i for i in passthrough if not 0 <= i < num_features]
+        if invalid:
+            raise ValueError(f"passthrough indices {invalid} out of range for {num_features}")
         self.clip = clip
-        self.eps = eps
         self.collecting = False
         self.register_buffer("mean", torch.zeros(num_features))
         self.register_buffer("var", torch.ones(num_features))
         self.register_buffer("count", torch.zeros(()))
+        mask = torch.zeros(num_features, dtype=torch.bool)
+        mask[list(passthrough)] = True
+        # Non-persistent: fixed by the constructor, so checkpoints carry no extra keys.
+        self.register_buffer("passthrough_mask", mask, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Return normalised continuous columns alongside untouched flag and cyclic columns."""
         # Symlog compresses mixed physical scales (seconds, metres, ratios) before standardising.
-        x = torch.sign(x) * torch.log1p(x.abs())
+        compressed = torch.sign(x) * torch.log1p(x.abs())
         if self.collecting:
-            self._update(x.detach().reshape(-1, x.shape[-1]))
-        z = (x - self.mean) / torch.sqrt(self.var + self.eps)
+            self._update(compressed.detach().reshape(-1, x.shape[-1]))
+        std = torch.sqrt(self.var).clamp_min(MIN_FEATURE_STD)
+        z = (compressed - self.mean) / std
         # Asinh keeps urgent deadlines distinct even far outside the collected distribution.
-        return self.clip * torch.asinh(z / self.clip)
+        normalised = self.clip * torch.asinh(z / self.clip)
+        return torch.where(self.passthrough_mask, x, normalised)
 
     @torch.no_grad()
     def _update(self, batch: torch.Tensor) -> None:
@@ -58,16 +81,41 @@ DEFAULT_INPUT_ENCODING: InputEncoding = "fourier"
 # Octave spacing captures both broad variation and small differences after normalisation.
 FOURIER_FREQUENCIES: tuple[float, ...] = (0.125, 0.25, 0.5, 1.0, 2.0)
 
-# Missing-time flags and task types already have a discrete encoding.
-TASK_PASSTHROUGH_FEATURES: tuple[int, ...] = (3, 6, 7, 8, 9, 10)
-# GAPOEnv._get_state_dict queue vector: time-of-day sin and cos are already periodic.
-QUEUE_PASSTHROUGH_FEATURES: tuple[int, ...] = (12, 13, 14, 15)
-# Robot flags and heading coordinates already have a discrete or cyclic encoding.
-ROBOT_PASSTHROUGH_FEATURES: tuple[int, ...] = (0, 3, 4, 9, 10, 11, 12, 14)
-# Category-aware node features include a consumption_enabled flag.
-NODE_CATEGORY_PASSTHROUGH_FEATURES: tuple[int, ...] = (14,)
-# GraphState.get_edge_features_complete encodes bed presence, mode and congestion as flags.
-EDGE_PASSTHROUGH_FEATURES: tuple[int, ...] = (9, 13, 14, 15, 16, 23)
+# Flags, one-hot columns and sine/cosine pairs are already well scaled and skip both steps.
+TASK_PASSTHROUGH_FEATURES = feature_indices(
+    TASK_FEATURE_NAMES,
+    (
+        "deadline_is_inf",
+        "stockout_is_inf",
+        "is_replenishment",
+        "is_returns",
+        "is_ad_hoc",
+        "is_emergency",
+    ),
+)
+QUEUE_PASSTHROUGH_FEATURES = feature_indices(
+    QUEUE_FEATURE_NAMES, ("time_sin", "time_cos", "day_sin", "day_cos")
+)
+ROBOT_PASSTHROUGH_FEATURES = feature_indices(
+    ROBOT_FEATURE_NAMES,
+    (
+        "has_telemetry",
+        "is_moving",
+        "is_on_edge",
+        "heading_sin",
+        "heading_cos",
+        "is_available",
+        "has_path",
+        "is_blocked",
+    ),
+)
+NODE_CATEGORY_PASSTHROUGH_FEATURES = feature_indices(
+    NODE_BASE_FEATURE_NAMES, ("consumption_enabled",)
+)
+EDGE_PASSTHROUGH_FEATURES = feature_indices(
+    EDGE_FEATURE_NAMES,
+    ("has_patient_bed", "mode_none", "mode_walk", "mode_lift", "mode_stairs", "is_congested"),
+)
 
 
 class FourierFeatureEncoder(nn.Module):
@@ -159,8 +207,8 @@ class GraphEncoder(nn.Module):
         self.shift_embedding_dim = shift_embedding_dim
         self.day_type_embedding_dim = day_type_embedding_dim
 
-        self.node_input_norm = FeatureNormalizer(node_continuous_dim)
-        self.edge_input_norm = FeatureNormalizer(edge_feat_dim)
+        self.node_input_norm = FeatureNormalizer(node_continuous_dim, node_passthrough)
+        self.edge_input_norm = FeatureNormalizer(edge_feat_dim, EDGE_PASSTHROUGH_FEATURES)
         self.node_input_expand, _ = InputExpanderFactory.build(
             input_encoding, node_continuous_dim, node_passthrough, project_back=True
         )
@@ -359,7 +407,7 @@ class RobotFleetEncoder(nn.Module):
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
-        self.robot_input_norm = FeatureNormalizer(robot_feat_dim)
+        self.robot_input_norm = FeatureNormalizer(robot_feat_dim, ROBOT_PASSTHROUGH_FEATURES)
         self.robot_input_expand, robot_input_dim = InputExpanderFactory.build(
             input_encoding, robot_feat_dim, ROBOT_PASSTHROUGH_FEATURES
         )
@@ -417,7 +465,7 @@ class TaskInputEncoder(nn.Module):
         input_encoding: InputEncoding = DEFAULT_INPUT_ENCODING,
     ) -> None:
         super().__init__()
-        self.input_norm = FeatureNormalizer(task_feat_dim)
+        self.input_norm = FeatureNormalizer(task_feat_dim, TASK_PASSTHROUGH_FEATURES)
         self.input_expand, task_input_dim = InputExpanderFactory.build(
             input_encoding, task_feat_dim, TASK_PASSTHROUGH_FEATURES
         )

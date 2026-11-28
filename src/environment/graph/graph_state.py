@@ -3,6 +3,7 @@ from typing import List, Optional
 
 import numpy as np
 
+from ..state_layout import EDGE_FEATURE_NAMES, NODE_BASE_FEATURE_NAMES
 from .edge import GraphEdge
 from .node import GraphNode
 
@@ -171,6 +172,8 @@ class GraphState:
                 float(len(node.category_inventory)),
                 float(1.0 if node.consumption_enabled else 0.0),
             ]
+            if len(base) != len(NODE_BASE_FEATURE_NAMES):
+                raise ValueError("Node features no longer match NODE_BASE_FEATURE_NAMES")
 
             temporal_features = [
                 intraday_weight,
@@ -263,6 +266,8 @@ class GraphState:
                 float(corridor_capacity),
                 float(is_congested),
             ]
+            if len(edge_continuous) != len(EDGE_FEATURE_NAMES):
+                raise ValueError("Edge features no longer match EDGE_FEATURE_NAMES")
             continuous_features.append(edge_continuous)
 
             from_idx = node_id_to_idx.get(edge.from_node, 0)
