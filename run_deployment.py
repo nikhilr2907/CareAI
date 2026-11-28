@@ -32,9 +32,7 @@ from src.utils.fleet_event_logger import FleetEventLogger
 from src.utils.ranking_snapshot_logger import RankingSnapshotLogger
 from src.utils.robot_sample_logger import RobotSampleLogger
 from src.utils.task_logger import TaskLogger
-from src.utils.training_utils import (
-    create_env_from_config_file,
-)
+from src.utils.training_utils import create_env_from_config_file, seed_all
 
 
 def parse_args() -> argparse.Namespace:
@@ -229,8 +227,7 @@ def main():
     )
 
     if args.seed is not None:
-        torch.manual_seed(args.seed)
-        np.random.seed(args.seed)
+        seed_all(args.seed)
         logger.info(f"Random seed set to: {args.seed}")
 
     if args.device == "auto":

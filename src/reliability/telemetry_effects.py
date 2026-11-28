@@ -11,7 +11,8 @@ class TelemetryEffectsManager:
     ):
         self.enable = enable
         self.graph_bounds = graph_bounds  # (min_x, max_x, min_y, max_y)
-        self.rng = np.random.RandomState()  # own stream so eval can pin events per seed
+        # Own stream drawn from the global one, so --seed fixes it and eval can pin it per seed.
+        self.rng = np.random.RandomState(np.random.randint(2**31 - 1))
         self._drift_rates: dict[int, tuple[float, float, float]] = {}
         self._wiener_state: dict[int, tuple[float, float, float]] = {}
         self._last_landmark_time: dict[int, float] = {}

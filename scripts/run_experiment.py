@@ -94,9 +94,7 @@ def prepare_runtime(args):
     if args.disable_optional_transformers:
         sys.modules["transformers"] = None  # type: ignore[assignment]
     sys.path.insert(0, str(ROOT))
-    import random
 
-    import numpy as np
     import torch
 
     from src.environment.graph import edge
@@ -105,9 +103,7 @@ def prepare_runtime(args):
 
     torch.set_num_threads(args.cpu_threads)
     torch.set_num_interop_threads(1)
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
+    training_utils.seed_all(args.seed)
     edge.INCLUDE_EQUIPMENT_EMERGENCY_FEATURES = args.feature_mode == "full"
     if args.movement_failures == "disabled":
         RobotSimulator._STUCK_TRIGGER_RATE_PER_S = 0.0

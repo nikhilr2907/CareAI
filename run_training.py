@@ -29,6 +29,7 @@ from src.utils.training_utils import (
     parse_args,
     run_evaluation,
     score_and_resort_robot_queues,
+    seed_all,
     select_nearest_robot,
     setup_logging_and_output,
 )
@@ -55,8 +56,7 @@ def main():
     )
 
     if args.seed is not None:
-        torch.manual_seed(args.seed)
-        np.random.seed(args.seed)
+        seed_all(args.seed)
         logger.info(f"Random seed set to: {args.seed}")
 
     use_curriculum = args.curriculum != "none"

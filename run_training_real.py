@@ -24,6 +24,7 @@ from src.utils.training_utils import (
     create_real_env_from_config_file,
     log_gpu_memory,
     parse_args,
+    seed_all,
     select_nearest_robot,
     setup_logging_and_output,
 )
@@ -48,8 +49,7 @@ async def main():
     )
 
     if args.seed is not None:
-        torch.manual_seed(args.seed)
-        np.random.seed(args.seed)
+        seed_all(args.seed)
 
     if not args.config:
         raise ValueError("--config is required for real training")

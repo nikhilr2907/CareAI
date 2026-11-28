@@ -24,6 +24,13 @@ from src.environment.graph_helpers import validate_connectivity
 from src.utils.evaluation_metrics import EvaluationMetrics
 
 
+def seed_all(seed: int) -> None:
+    """Seed the Python, NumPy and Torch generators that every simulation component draws from."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Train GAPO policy for hospital robot task assignment"
