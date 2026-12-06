@@ -2,9 +2,8 @@
 
 # CareRobotics
 
-CareRobotics builds robots that restock hospital wards. This repository holds the software that decides which robot does which job.
+CareRobotics builds logistics robots for hospitals. This repository holds the the code for the orchestration system.
 
-A simulated hospital produces restocking tasks as wards use up supplies. A learned policy, GAPO, picks a robot for each task. The policy is trained with reinforcement learning in simulation and can then drive real robots through a ROS bridge.
 
 ```mermaid
 flowchart LR
@@ -14,15 +13,6 @@ flowchart LR
     T -->|better policy| P
 ```
 
-## Quick start
-
-```bash
-pip install -r requirements.txt
-python run_training.py --config configs/small_demo_hospital.json --iterations 50
-python run_deployment.py --config configs/small_demo_hospital.json --use-trained --checkpoint <path to .pth>
-```
-
-Hospital configs are kept outside version control. Place them in `configs/` before running.
 
 ## Documentation
 
