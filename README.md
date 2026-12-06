@@ -7,9 +7,9 @@ CareRobotics builds logistics robots for hospitals. This repository holds the th
 
 ```mermaid
 flowchart LR
-    H[Hospital simulator] -->|tasks and robot state| P[GAPO policy]
+    H[Hospital] -->|tasks and robot state| P[policy]
     P -->|which robot gets the task| H
-    H -->|reward| T[PPO trainer]
+    H -->|reward| T[learning]
     T -->|better policy| P
 ```
 
