@@ -20,7 +20,7 @@ flowchart LR
 - **Hospital graph.** The config turned into nodes, which are locations, and edges, which are corridors and lifts. See [Simulator](simulator.md).
 - **Environment.** `GAPOTaskAssignmentEnv` in `src/environment/gapo_env.py`. It moves time forward, uses up stock, creates tasks, moves robots and scores what happened.
 - **GAPO policy.** A graph neural network with attention, in `src/multi_agent_ppo/`. It reads the environment's observation and scores every robot for the current task. See [Policy and training](policy-and-training.md).
-- **PPO trainer.** `run_training.py` collects decisions and their outcomes, then improves the policy with proximal policy optimisation.
+- **Training Module.** `run_training.py` collects decisions and their outcomes, then improves the policy with proximal policy optimisation.
 
 ## One decision, step by step
 
