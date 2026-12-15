@@ -159,12 +159,16 @@ class GAPOTaskAssignmentEnv:
             # occupancy_count node feature fed to the GNN.
             for edge in self._active_graph.edges:
                 edge.active_robot_ids = []
+                edge.active_robot_progress.clear()
             for node in self._active_graph.nodes:
                 node.current_robot_ids = []
         else:
             raise RuntimeError(
                 "No config loaded. Call create_env_from_config_file() before reset()."
             )
+
+        self.emergency_event_manager.reset(self._active_graph)
+        self.equipment_traffic_manager.reset(self._active_graph)
 
         if self.graph_state and self._active_graph.nodes:
             x_coords = [node.x for node in self._active_graph.nodes]
@@ -185,6 +189,8 @@ class GAPOTaskAssignmentEnv:
             )
         self.episode_break_stockouts = 0
 
+        # Zero the clock first because the robot and telemetry resets below read it.
+        self.current_time = 0.0
         self.robots = []
         self.robot_simulators = []
         self._offline_robots.clear()
@@ -218,8 +224,8 @@ class GAPOTaskAssignmentEnv:
 
         self.pending_tasks = []
         self.completed_tasks = []
+        self.emergency_tasks = []
         self.next_task_id = 1
-        self.current_time = 0.0
         self.last_inventory_check = 0.0
         self._task_battery_snapshots.clear()
         self._loaded_items.clear()

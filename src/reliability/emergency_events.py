@@ -21,6 +21,13 @@ class EmergencyEventManager:
         self.duration_s_range = duration_s_range
         self._active_until: dict[int, float] = {}
 
+    def reset(self, graph_state: "GraphState") -> None:
+        """End every active emergency and forget its scheduled end time."""
+        # End times use the old episode clock, so they would never fire after a reset.
+        self._active_until = {}
+        for edge in graph_state.edges:
+            edge.emergency_active = False
+
     def update(self, graph_state: "GraphState", current_time: float, dt: float) -> None:
         if not self.enable:
             return

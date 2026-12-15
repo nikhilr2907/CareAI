@@ -55,6 +55,13 @@ class EquipmentTrafficManager:
         )  # own stream so eval can pin events per seed
         self._active: list[tuple[int, str, float]] = []  # (edge_index, category, end_time)
 
+    def reset(self, graph_state: "GraphState") -> None:
+        """Remove all equipment from the corridors and forget its scheduled departures."""
+        # Departure times use the old episode clock, so they would never fire after a reset.
+        self._active = []
+        for edge in graph_state.edges:
+            edge.equipment_counts.clear()
+
     def _time_multiplier(self, category: str, current_time: float) -> float:
         bumps = self._TIME_PROFILES.get(category)
         if not bumps:
