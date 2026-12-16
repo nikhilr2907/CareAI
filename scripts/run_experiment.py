@@ -107,7 +107,7 @@ def prepare_runtime(args):
     edge.INCLUDE_EQUIPMENT_EMERGENCY_FEATURES = args.feature_mode == "full"
     if args.movement_failures == "disabled":
         RobotSimulator._STUCK_TRIGGER_RATE_PER_S = 0.0
-        RobotSimulator._SLIP_TRIGGER_PROB = 0.0
+        RobotSimulator._SLIP_TRIGGER_RATE_PER_S = 0.0
     original_factory = training_utils.create_env_from_config_file
 
     def create_env(*positional, **keywords):

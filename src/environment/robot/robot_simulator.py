@@ -339,7 +339,7 @@ class RobotSimulator:
 
     _STUCK_TRIGGER_RATE_PER_S = 0.0005
     _STUCK_DURATION_RANGE_S = (5.0, 20.0)
-    _SLIP_TRIGGER_PROB = 0.01
+    _SLIP_TRIGGER_RATE_PER_S = 0.001
     _SLIP_FACTOR = 0.8
 
     def _apply_movement_failures(self, time_delta: float) -> None:
@@ -357,7 +357,7 @@ class RobotSimulator:
             self.velocity_ms = 0.0
             return
 
-        if np.random.random() < self._SLIP_TRIGGER_PROB:
+        if np.random.random() < self._SLIP_TRIGGER_RATE_PER_S * time_delta:
             self.velocity_ms *= self._SLIP_FACTOR
 
     def _arrive_at_node(self, node_idx: int, arrival_time: float) -> None:
