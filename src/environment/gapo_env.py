@@ -618,7 +618,9 @@ class GAPOTaskAssignmentEnv:
 
             # Idle time accumulates here; a fleet event fires once it crosses the 10s threshold.
             _velocity_threshold = 0.05
-            if simulator.velocity_ms < _velocity_threshold:
+            # A lift ride has zero speed by design, so it is neither idle nor blocked.
+            is_riding_lift = self._is_riding_lift(simulator.current_edge_index)
+            if simulator.velocity_ms < _velocity_threshold and not is_riding_lift:
                 robot.consecutive_idle_s += dt
                 if robot.consecutive_idle_s >= 10.0 and not robot._stationary_event_fired:
                     robot._stationary_event_fired = True
@@ -1015,6 +1017,10 @@ class GAPOTaskAssignmentEnv:
 
         return total_reward
 
+    def _is_riding_lift(self, edge_index: int | None) -> bool:
+        """Return whether an edge index names a lift the robot is currently riding."""
+        return edge_index is not None and self._active_graph.edges[edge_index].is_lift()
+
     def _is_on_corridor_edge(self, edge_index: int | None) -> bool:
         """Return whether an edge index names a walked corridor rather than a node or a lift."""
         return edge_index is not None and not self._active_graph.edges[edge_index].is_lift()
@@ -1264,7 +1270,11 @@ class GAPOTaskAssignmentEnv:
                 float(has_path),
                 float(len(remaining_path)),
                 # is_moving comes from the drive state, so simulated speed dropouts cannot flip it.
-                float(has_path and not telemetry.is_moving),
+                float(
+                    has_path
+                    and not telemetry.is_moving
+                    and not self._is_riding_lift(telemetry.current_edge_index)
+                ),
                 telemetry.position_confidence,
             ]
             node_ids[i] = [
