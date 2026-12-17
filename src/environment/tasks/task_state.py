@@ -25,6 +25,7 @@ class Task(_TaskExecutionMetrics):
     estimated_duration: float  # Expected time to complete task
     task_type: str  # 'replenishment', 'returns', 'ad_hoc', 'emergency'; 'emergency_manual' for manual shutdown
     num_items: int = 1  # Number of items to deliver (for capacity management)
+    items_delivered: int = 0  # Items actually dropped off, set when the dropoff leg completes
 
     # Inventory context
     time_to_stockout: float = 999.0  # Legacy alias for initial time-to-stockout, in hours.

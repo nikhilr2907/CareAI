@@ -747,6 +747,7 @@ class GAPOTaskAssignmentEnv:
                     robot.mark_pickup_complete(task.task_id)
                 else:
                     delivered_items = self._loaded_items.pop(task.task_id)
+                    task.items_delivered = delivered_items
                 if task.leg_type == "dropoff" and task.task_type == "replenishment":
                     to_node = self._active_graph.nodes[task.to_location_index]
                     if task.sku_id:
@@ -914,9 +915,16 @@ class GAPOTaskAssignmentEnv:
                         robot = r
                         break
 
+            # An empty delivery moved nothing, so it earns no completion reward.
+            delivered_something = task.items_delivered > 0
+
             # Reward is proportional to pre-delivery stock ratio: higher when the drop
             # arrives proactively (before the shelf is nearly empty).
-            if task.task_type == "replenishment" and task.leg_type == "dropoff":
+            if (
+                task.task_type == "replenishment"
+                and task.leg_type == "dropoff"
+                and delivered_something
+            ):
                 to_node = self._active_graph.nodes[task.to_location_index]
                 if task.sku_id is not None and task.sku_stock_before_dropoff is not None:
                     sku_data = to_node.sku_inventory[task.sku_id]
@@ -931,7 +939,7 @@ class GAPOTaskAssignmentEnv:
                 if not is_break and 0 < secs_to_break <= self.proactive_restock_lead_time_s:
                     task_reward += 8.0
 
-            if task.task_type == "ad_hoc" and task.leg_type == "dropoff":
+            if task.task_type == "ad_hoc" and task.leg_type == "dropoff" and delivered_something:
                 task_reward += 1.0
 
             # Rewards carrying more per trip across the fleet (consolidation incentive).
