@@ -54,7 +54,7 @@ def _compute_sku_rate(node, sku_id: str, graph_state, current_time_seconds: floa
         return 0.0
     sku_db = getattr(graph_state, "sku_database", None)
     if not sku_db or sku_id not in sku_db:
-        return 0.0
+        raise ValueError(f"SKU {sku_id!r} on node {node.node_id} is missing from the sku_database")
     sku_data = sku_db[sku_id]
     consumption = sku_data.get("consumption_model", {})
     daily_dist = consumption.get("daily_distribution", {})

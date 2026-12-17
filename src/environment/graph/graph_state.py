@@ -3,7 +3,7 @@ from typing import List, Optional
 
 import numpy as np
 
-from ..state_layout import SKU_STAT_FEATURE_NAMES
+from ..state_layout import NODE_TYPES, SKU_STAT_FEATURE_NAMES
 from .edge import GraphEdge
 from .node import GraphNode
 
@@ -24,8 +24,6 @@ class GraphState:
 
     def get_node_features_complete(self) -> tuple:
         """Extract core (continuous, categorical node_type_id) node features for models without category stats."""
-        node_type_to_id = {"storage": 0, "corridor": 1, "recovery": 2, "hub": 3}
-
         continuous_features = []
         categorical_features = []
 
@@ -42,7 +40,7 @@ class GraphState:
             ]
             continuous_features.append(node_continuous)
 
-            node_type_id = node_type_to_id.get(node.node_type, 0)
+            node_type_id = NODE_TYPES.index(node.node_type)
             categorical_features.append([node_type_id])
 
         return (
@@ -105,8 +103,6 @@ class GraphState:
 
     def get_node_features_with_category_stats(self) -> tuple:
         """Extract node features (geometry, inventory, temporal) plus per-category stats and categorical embeddings."""
-        node_type_to_id = {"storage": 0, "corridor": 1, "recovery": 2, "hub": 3}
-
         category_order = self.category_order or []
         department_order = self.department_order or []
 
@@ -157,7 +153,7 @@ class GraphState:
                 stock_ratio = (stock / max_stock) if max_stock > 0 else 0.0
                 cat_feats.extend([stock_ratio, rate, min(tts, 999.0)])
 
-            node_type_id = node_type_to_id.get(node.node_type, 0)
+            node_type_id = NODE_TYPES.index(node.node_type)
             categorical_features.append([node_type_id, dept_id, shift_period_id, day_type_id])
 
             continuous_features.append(base + temporal_features + cat_feats)
@@ -235,8 +231,8 @@ class GraphState:
             ]
             continuous_features.append(edge_continuous)
 
-            from_idx = node_id_to_idx.get(edge.from_node, 0)
-            to_idx = node_id_to_idx.get(edge.to_node, 0)
+            from_idx = node_id_to_idx[edge.from_node]
+            to_idx = node_id_to_idx[edge.to_node]
             node_indices.append([from_idx, to_idx])
 
         return (
@@ -245,9 +241,9 @@ class GraphState:
         )
 
     def get_node_by_index(self, idx: int) -> GraphNode:
-        if 0 <= idx < len(self.nodes):
-            return self.nodes[idx]
-        return self.nodes[0]
+        if not 0 <= idx < len(self.nodes):
+            raise IndexError(f"Node index {idx} is outside [0, {len(self.nodes)})")
+        return self.nodes[idx]
 
     def get_node_sku_features(self) -> tuple:
         """Build the (sku_features, sku_mask) tensors over the global SKU order, one row per node per SKU."""

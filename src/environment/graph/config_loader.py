@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+from ..state_layout import NODE_TYPES
 from .extended_config_parser import ExtendedConfigParser
 from .mock_config_parser import MockConfigParser
 from .node import GraphNode, SKUInventory
@@ -51,7 +52,31 @@ def load_config_from_file(config_path: str) -> Tuple[List[GraphNode], List[Tuple
                     f"expected an integer in [0, {len(nodes)})"
                 )
         meta["robot_initial_nodes"] = initial_nodes.copy()
+    _validate_graph(nodes, edges, meta)
     return nodes, edges, meta
+
+
+def _validate_graph(nodes: List[GraphNode], edges: List[Tuple[int, int]], meta: Dict) -> None:
+    """Reject unknown node types, out of range edge endpoints and SKUs missing from the database."""
+    for node in nodes:
+        if node.node_type not in NODE_TYPES:
+            raise ValueError(
+                f"Node {node.node_id} has unknown type {node.node_type!r}, expected one of {NODE_TYPES}"
+            )
+    for edge in edges:
+        for index in edge:
+            if type(index) is not int or not 0 <= index < len(nodes):
+                raise ValueError(
+                    f"Edge {edge!r} has invalid node index {index!r}, "
+                    f"expected an integer in [0, {len(nodes)})"
+                )
+    sku_database = meta.get("sku_database") or {}
+    for node in nodes:
+        unknown = sorted(set(node.sku_inventory) - set(sku_database))
+        if unknown:
+            raise ValueError(
+                f"Node {node.node_id} stocks SKUs missing from the sku_database: {unknown}"
+            )
 
 
 def _normalize_category(name: str) -> str:

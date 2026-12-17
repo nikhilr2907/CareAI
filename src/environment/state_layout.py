@@ -3,6 +3,9 @@ from dataclasses import dataclass
 
 MISSING_ID = -1
 
+# Position in this tuple is the node type id fed to the node type embedding.
+NODE_TYPES: tuple[str, ...] = ("storage", "corridor", "recovery", "hub")
+
 TASK_FEATURE_NAMES: tuple[str, ...] = (
     "estimated_duration_s",
     "age_s",
