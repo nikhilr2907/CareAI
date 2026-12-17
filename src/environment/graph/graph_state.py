@@ -193,8 +193,8 @@ class GraphState:
 
             base_cost = edge.distance_m / edge.max_v_ms
             num_active = float(len(edge.active_robot_ids))
-            corridor_capacity = edge.jam_density()
-            congestion_factor = edge.congestion_factor()  # matches simulator physics exactly
+            corridor_capacity = edge.jam_density(observed=True)
+            congestion_factor = edge.congestion_factor(observed=True)
             is_congested = 1.0 if congestion_factor > 0.8 else 0.0
 
             same_dir = 0.0

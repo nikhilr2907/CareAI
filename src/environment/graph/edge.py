@@ -134,7 +134,9 @@ class GraphEdge:
         "bariatric_bed": (1.3, 5.5),
     }
 
-    def _equipment_width_m(self) -> float:
+    def _equipment_width_m(self, observed: bool = False) -> float:
+        if observed and not INCLUDE_EQUIPMENT_EMERGENCY_FEATURES:
+            return 0.0
         return sum(
             self._EQUIPMENT_SPECS[category][0]
             for category, count in self.equipment_counts.items()
@@ -147,8 +149,8 @@ class GraphEdge:
             for category, count in self.equipment_counts.items()
         )
 
-    def effective_speed(self) -> float:
-        """Speed a robot can travel at on this edge right now, given who/what is on it."""
+    def effective_speed(self, observed: bool = False) -> float:
+        """Speed a robot can travel at now, as the policy sees it when observed is set."""
         if self.congestion_model == "legacy":
             capacity = 2
             num_active = max(1, len(self.active_robot_ids))
@@ -156,33 +158,36 @@ class GraphEdge:
                 return self.max_v_ms * max(0.2, capacity / num_active)
             return self.max_v_ms
 
-        if self.emergency_active:
+        hide_hidden_signals = observed and not INCLUDE_EQUIPMENT_EMERGENCY_FEATURES
+        if self.emergency_active and not hide_hidden_signals:
             # Right-of-way: other traffic yields rather than negotiating space.
             return self.max_v_ms * self._MIN_SPEED_FRACTION
 
-        occupant_equivalents = len(self.active_robot_ids) + self.equipment_equivalents()
+        equipment = 0.0 if hide_hidden_signals else self.equipment_equivalents()
+        occupant_equivalents = len(self.active_robot_ids) + equipment
         if self.has_patient_bed:
             occupant_equivalents += self._BED_EQUIVALENCE
         speed_fraction = max(
-            self._MIN_SPEED_FRACTION, 1.0 - min(occupant_equivalents / self.jam_density(), 1.0)
+            self._MIN_SPEED_FRACTION,
+            1.0 - min(occupant_equivalents / self.jam_density(observed), 1.0),
         )
         return self.max_v_ms * speed_fraction
 
-    def jam_density(self) -> float:
+    def jam_density(self, observed: bool = False) -> float:
         """Occupant-equivalents this corridor's area can hold before effective_speed bottoms out."""
         bed_width = self._BED_WIDTH_M if self.has_patient_bed else 0.0
-        eaten_width = bed_width + self._equipment_width_m()
+        eaten_width = bed_width + self._equipment_width_m(observed)
         effective_width = max(
             0.3, (self.corridor_width - eaten_width) * (1.0 - min(self.clutter_level, 0.95))
         )
         area_m2 = effective_width * max(self.distance_m, 0.5)
         return area_m2 * self._JAM_DENSITY_PER_M2
 
-    def congestion_factor(self) -> float:
+    def congestion_factor(self, observed: bool = False) -> float:
         """How congested this edge is right now, in [0, 1] -- the same signal effective_speed acts on."""
         if self.max_v_ms <= 0:
             return 0.0
-        return 1.0 - (self.effective_speed() / self.max_v_ms)
+        return 1.0 - (self.effective_speed(observed) / self.max_v_ms)
 
     def is_lift(self) -> bool:
         return self.mode in ("lift", "elevator", "service_lift")
